@@ -27,7 +27,7 @@
     <div>
       <strong>CampaignGuard AI</strong> · Evidence-Grounded Marketing Decision Support
     </div>
-    <span class="badge">MODE: SIMULATED OFFLINE DEMO (ZERO AUTONOMOUS SPEND)</span>
+    <span class="badge">LOCAL DEMO WORKBENCH · NO ENTERPRISE AUTH · ZERO AUTONOMOUS SPEND</span>
   </header>
   <div class="container">
     <div>
@@ -39,11 +39,7 @@
         <h3>Human Review Escalation</h3>
         <input id="rev-id" placeholder="request_id" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
         <input id="rev-digest" placeholder="certificate_digest" readonly style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#94a3b8;border:1px solid #334155;" />
-        <input id="rev-user" placeholder="reviewer id" value="ops_reviewer" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
-        <select id="rev-role" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;">
-          <option value="marketing_manager">marketing_manager</option>
-          <option value="compliance_lead">compliance_lead</option>
-        </select>
+        <input id="rev-token" type="password" placeholder="Optional X-Reviewer-Token (server-bound identity)" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
         <select id="rev-dec" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;">
           <option value="APPROVED">APPROVED</option>
           <option value="NEEDS_INFO">NEEDS_INFO</option>
@@ -77,12 +73,19 @@
     }
     async function analyze(reqId) {
       document.getElementById('rev-id').value = reqId;
+      const headers = {'Content-Type': 'application/json'};
+      const tok = document.getElementById('rev-token').value.trim();
+      if (tok) headers['X-Reviewer-Token'] = tok;
       const res = await fetch('/api/analyze', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers,
         body: JSON.stringify({request_id: reqId, mode: 'SIMULATED_OFFLINE'})
       });
       const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('result-panel').innerHTML = `<pre>${JSON.stringify(data, null, 2)}</pre>`;
+        return;
+      }
       document.getElementById('rev-digest').value = data.certificate_digest;
       const c = data.certificate;
       const cls = data.disposition === 'VERIFIED_RECOMMENDATION' ? 'pill-ok' : (data.disposition === 'HUMAN_REVIEW_REQUIRED' ? 'pill-bad' : 'pill-warn');
@@ -107,21 +110,22 @@
       `;
     }
     async function submitReview() {
+      const headers = {'Content-Type': 'application/json'};
+      const tok = document.getElementById('rev-token').value.trim();
+      if (tok) headers['X-Reviewer-Token'] = tok;
       const res = await fetch('/api/review', {
         method: 'POST',
-        headers: {'Content-Type': 'application/json'},
+        headers,
         body: JSON.stringify({
           request_id: document.getElementById('rev-id').value,
           certificate_digest: document.getElementById('rev-digest').value,
-          reviewer: document.getElementById('rev-user').value,
-          reviewer_role: document.getElementById('rev-role').value,
           decision: document.getElementById('rev-dec').value,
           notes: document.getElementById('rev-notes').value
         })
       });
       const d = await res.json();
       document.getElementById('rev-status').innerText = res.ok
-        ? `Persisted review #${d.total_reviews} (${d.entry.auth_mode}): ${d.entry.decision}`
+        ? `Persisted review #${d.total_reviews} (${d.entry.reviewer} / ${d.entry.auth_mode}): ${d.entry.decision}`
         : `Rejected (${res.status}): ${d.detail}`;
     }
     loadRequests();

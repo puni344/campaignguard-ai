@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import json
 import sqlite3
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from ..domain.types import AnalysisRequest, Objective, parse_finite_decimal
+from .contracts import AuthoritativePackageLeg, AuthoritativePackageOption, AuthoritativeRestriction
 
 
 class ReadOnlySQLiteRepo:
@@ -109,8 +112,8 @@ class ReadOnlySQLiteRepo:
             if d_aids:
                 ph = ",".join("?" * len(d_aids))
                 extra = conn.execute(
-                    f"SELECT * FROM ads WHERE ad_id IN ({ph}) AND ad_source = 'campaign'",
-                    tuple(sorted(d_aids)),
+                    f"SELECT * FROM ads WHERE ad_id IN ({ph}) AND campaign_id = ? AND ad_source = 'campaign'",
+                    tuple(sorted(d_aids)) + (campaign_id,),
                 ).fetchall()
         out: dict[str, dict[str, Any]] = {}
         for r in list(rows) + list(extra):
@@ -196,3 +199,111 @@ class ReadOnlySQLiteRepo:
                 continue
             out.append(d)
         return out
+
+    def get_authoritative_discrete_packages(self, request_id: str) -> list[AuthoritativePackageOption]:
+        """Load versioned, immutable discrete package options and legs directly from discrete_packages.sqlite."""
+        db_file = self.data_dir / "discrete_packages.sqlite"
+        if not db_file.exists():
+            return []
+        with self._connect_ro("discrete_packages.sqlite") as conn:
+            opt_rows = conn.execute(
+                "SELECT * FROM package_options WHERE case_id = ? ORDER BY contract_version DESC, option_id",
+                (request_id,),
+            ).fetchall()
+            if not opt_rows:
+                return []
+            latest_ver = max(int(r["contract_version"]) for r in opt_rows)
+            opts_cur = [r for r in opt_rows if int(r["contract_version"]) == latest_ver]
+            options: list[AuthoritativePackageOption] = []
+            for r in opts_cur:
+                oid = str(r["option_id"])
+                leg_rows = conn.execute(
+                    "SELECT * FROM package_legs WHERE option_id = ? AND contract_version = ? ORDER BY leg_idx",
+                    (oid, latest_ver),
+                ).fetchall()
+                legs = tuple(
+                    AuthoritativePackageLeg(
+                        ad_id=str(lr["ad_id"]),
+                        scope_id=str(lr["scope_id"]),
+                        region=str(lr["market"]),
+                        spend_usd=parse_finite_decimal(lr["spend_usd"], "spend_usd"),
+                        outcomes=parse_finite_decimal(lr["outcomes"], "outcomes"),
+                        contribution_per_outcome_usd=Decimal(str(lr["contribution_per_outcome_usd"] or 0)),
+                        sec_num=int(lr["sec_num"]),
+                        sec_den=int(lr["sec_den"]),
+                    )
+                    for lr in leg_rows
+                )
+                mx = tuple(json.loads(r["mutually_exclusive_with_json"] or "[]"))
+                options.append(
+                    AuthoritativePackageOption(
+                        option_id=oid,
+                        case_id=request_id,
+                        contract_version=latest_ver,
+                        mutually_exclusive_with=mx,
+                        legs=legs,
+                    )
+                )
+            return options
+
+    def get_authoritative_experiment_slots(self, request_id: str) -> list[dict[str, Any]]:
+        """Load immutable experiment contract slots directly from experiment_contracts.sqlite."""
+        db_file = self.data_dir / "experiment_contracts.sqlite"
+        if not db_file.exists():
+            return []
+        with self._connect_ro("experiment_contracts.sqlite") as conn:
+            rows = conn.execute(
+                "SELECT * FROM experiment_slots WHERE case_id = ? ORDER BY contract_version DESC, slot_name",
+                (request_id,),
+            ).fetchall()
+        if not rows:
+            return []
+        latest_ver = max(int(r["contract_version"]) for r in rows)
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            if int(r["contract_version"]) != latest_ver:
+                continue
+            out.append({
+                "slot_name": str(r["slot_name"]),
+                "contract_version": latest_ver,
+                "arm_media_costs_usd": json.loads(r["arm_media_costs_json"]),
+                "one_time_setup_fee_usd": float(r["one_time_setup_fee_usd"]),
+                "required_per_arm": r["required_per_arm"],
+                "available_per_arm": r["available_per_arm"],
+                "daily_capacity_per_arm": r["daily_capacity_per_arm"],
+                "review_days": r["review_days"],
+                "start_date_iso": r["start_date_iso"],
+                "deadline_iso": r["deadline_iso"],
+            })
+        return out
+
+    def get_creative_restrictions(self, request_id: str, as_of: str) -> list[AuthoritativeRestriction]:
+        """Load active, unsuperseded placement-specific creative restrictions effective <= as_of."""
+        db_file = self.data_dir / "creative_restrictions.sqlite"
+        if not db_file.exists():
+            return []
+        with self._connect_ro("creative_restrictions.sqlite") as conn:
+            rows = conn.execute(
+                "SELECT * FROM creative_restrictions WHERE case_id = ? AND effective_on <= ? AND reported_on <= ? ORDER BY restriction_id",
+                (request_id, as_of, as_of),
+            ).fetchall()
+        all_r = [
+            AuthoritativeRestriction(
+                restriction_id=str(r["restriction_id"]),
+                case_id=str(r["case_id"]),
+                ad_id=str(r["ad_id"]),
+                scope_id=str(r["scope_id"]) if r["scope_id"] else None,
+                restriction_type=str(r["restriction_type"]),
+                rule_mode=str(r["rule_mode"]),
+                pattern_value=str(r["pattern_value"]) if r["pattern_value"] else None,
+                window_start_ms=int(r["window_start_ms"]) if r["window_start_ms"] is not None else None,
+                window_end_ms=int(r["window_end_ms"]) if r["window_end_ms"] is not None else None,
+                crop_top_pct=float(r["crop_top_pct"]) if r["crop_top_pct"] is not None else None,
+                effective_on=str(r["effective_on"]),
+                reported_on=str(r["reported_on"]),
+                superseded_by=str(r["superseded_by"]) if r["superseded_by"] else None,
+            )
+            for r in rows
+        ]
+        active_rids = {x.restriction_id for x in all_r}
+        return [x for x in all_r if not (x.superseded_by and x.superseded_by in active_rids)]

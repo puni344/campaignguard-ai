@@ -154,13 +154,25 @@ def evaluate_evidence_relation(
             "Peer competitor benchmark cannot substitute for client rollout performance.",
         )
 
+    if record.source_type == "scope" and record.quoted_fields.get("eligible") in (0, False):
+        return EvidenceEdge(
+            claim.claim_id,
+            record.source_id,
+            EvidenceRelation.CONTRADICTS,
+            f"Scope {record.source_id} is ineligible (eligible=0).",
+        )
+
     if record.measurement_status in (MeasurementStatus.PENDING, MeasurementStatus.UNAVAILABLE):
-        if claim.expected_status == MeasurementStatus.CONFIRMED:
+        if claim.expected_status == MeasurementStatus.CONFIRMED or claim.kind in (
+            ClaimKind.ALLOCATION,
+            ClaimKind.PRIMARY_METRIC,
+            ClaimKind.SECONDARY_GUARDRAIL,
+        ):
             return EvidenceEdge(
                 claim.claim_id,
                 record.source_id,
                 EvidenceRelation.INSUFFICIENT,
-                f"Record status is {record.measurement_status.value}, cannot establish confirmed claim.",
+                f"Record status is {record.measurement_status.value}, cannot establish allocation/confirmed claim.",
             )
         if record.measurement_status == MeasurementStatus.UNAVAILABLE:
             return EvidenceEdge(

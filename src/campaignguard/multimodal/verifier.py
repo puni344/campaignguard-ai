@@ -22,10 +22,10 @@ from .ocr_backend import get_default_ocr_callback
 
 _ADDRESS_PAT = re.compile(
     r"(?:\b\d{1,5}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9.'-]{1,24}\s+"
-    r"(?:street|st\.?|ave(?:nue)?|blvd|boulevard|road|rd\.?|lane|ln\.?|dr(?:ive)?|way|pkwy|straße|str\.?|calle|rue)\b"
-    r"|\b\d{1,5}\s*[A-Za-zÀ-ÿ]{3,24}\s*(?:street|ave(?:nue)?|blvd|boulevard|road|lane|drive|pkwy|straße)\b"
+    r"(?:street|st\.?|ave(?:nue)?|blvd|boulevard|road|rd\.?|lane|ln\.?|dr(?:ive)?|way|pkwy|straße|str\.?|calle|rue|terrace|ter\.?|court|ct\.?|place|pl\.?|circle|cir\.?|plaza|alley|sq\.?|square|trail)\b"
+    r"|\b\d{1,5}\s*[A-Za-zÀ-ÿ]{3,24}\s*(?:street|ave(?:nue)?|blvd|boulevard|road|lane|drive|pkwy|straße|terrace|court|place|circle|plaza|alley)\b"
     r"|\b\d{1,5}\s*(?:rue|calle|avenida)\s*[A-Za-zÀ-ÿ]{3,24}\b"
-    r"|\b[A-ZÀ-ÿ][a-zà-ÿ]{2,}\s*(?:Street|Avenue|Boulevard|Road|Lane|Drive|Ave|Blvd|Straße)\b"
+    r"|\b[A-ZÀ-ÿ][a-zà-ÿ]{2,}\s*(?:Street|Avenue|Boulevard|Road|Lane|Drive|Ave|Blvd|Straße|Terrace|Court|Place|Circle|Plaza)\b"
     r"|\b(?:street\s+address|addr(?:ess)?\s*:))",
     re.IGNORECASE,
 )
@@ -36,6 +36,13 @@ def detect_address_in_text(text: str) -> bool:
     if not text or not text.strip():
         return False
     return bool(_ADDRESS_PAT.search(text))
+
+
+def extract_address_matches(text: str) -> tuple[str, ...]:
+    """Return every distinct matched street-address substring from text cleanly."""
+    if not text or not text.strip():
+        return ()
+    return tuple(m.group(0).strip() for m in _ADDRESS_PAT.finditer(text))
 
 
 class ObservationState(str, Enum):
@@ -110,8 +117,11 @@ def measure_image_readability(img: Image.Image) -> dict[str, Any]:
     }
 
 
-def analyze_wav_audio(wav_path: Path) -> dict[str, Any]:
-    """Deterministic RMS loudness and burst activity detector for extracted 16-bit PCM WAV files."""
+def analyze_wav_audio(
+    wav_path: Path,
+    window_ms: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Deterministic RMS loudness, playback-window slicing & speech-vs-tone modulation detector for 16-bit PCM WAV."""
     with wave.open(str(wav_path), "rb") as wf:
         n_ch = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -119,31 +129,70 @@ def analyze_wav_audio(wav_path: Path) -> dict[str, Any]:
         n_frames = wf.getnframes()
         raw = wf.readframes(n_frames)
     if sampwidth != 2 or n_frames == 0:
-        return {"readable": False, "duration_sec": 0.0, "rms_dbfs": None, "active_signal": None}
-    samples = struct.unpack(f"<{n_frames * n_ch}h", raw)
+        return {"readable": False, "duration_sec": 0.0, "rms_dbfs": None, "active_signal": None, "audio_class": "UNREADABLE", "has_speech": None}
+
+    samples_all = struct.unpack(f"<{n_frames * n_ch}h", raw)
+    if window_ms is not None:
+        st_f = max(0, int((window_ms[0] / 1000.0) * framerate)) * n_ch
+        en_f = min(len(samples_all), int((window_ms[1] / 1000.0) * framerate) * n_ch)
+        if en_f <= st_f:
+            return {"readable": False, "duration_sec": 0.0, "rms_dbfs": None, "active_signal": None, "audio_class": "UNREADABLE", "has_speech": None, "window_ms": list(window_ms)}
+        samples = samples_all[st_f:en_f]
+    else:
+        samples = samples_all
+
     sq_sum = sum(s * s for s in samples)
     rms = math.sqrt(sq_sum / max(1, len(samples)))
     dbfs = 20.0 * math.log10(rms / 32768.0) if rms > 1.0 else -96.0
-    # Split into 100ms chunks to see if non-silent audio bursts exist
-    chunk_len = max(1, (framerate // 10) * n_ch)
+
+    # Measure 25ms frame RMS modulation envelope to distinguish speech-like cadence from constant sine tones
+    frame_len = max(1, (framerate // 40) * n_ch)
+    frame_rms: list[float] = []
     active_chunks = 0
     total_chunks = 0
-    for i in range(0, len(samples), chunk_len):
-        seg = samples[i : i + chunk_len]
-        if not seg:
+    for i in range(0, len(samples), frame_len):
+        seg = samples[i : i + frame_len]
+        if len(seg) < max(1, frame_len // 2):
             continue
         total_chunks += 1
         c_rms = math.sqrt(sum(x * x for x in seg) / len(seg))
+        frame_rms.append(c_rms)
         c_db = 20.0 * math.log10(c_rms / 32768.0) if c_rms > 1.0 else -96.0
         if c_db > -48.0:
             active_chunks += 1
+
+    active = dbfs > -52.0 or active_chunks > 0
+    env_cv = 0.0
+    if active and frame_rms:
+        mean_r = sum(frame_rms) / len(frame_rms)
+        if mean_r > 1.0:
+            std_r = math.sqrt(sum((x - mean_r) ** 2 for x in frame_rms) / len(frame_rms))
+            env_cv = std_r / mean_r
+
+    if not active:
+        audio_class = "SILENT"
+        has_speech: bool | None = False
+    elif env_cv >= 0.18:
+        audio_class = "SPEECH_LIKELY"
+        has_speech = True
+    elif env_cv < 0.08:
+        audio_class = "NON_SPEECH_TONE"
+        has_speech = False
+    else:
+        audio_class = "AMBIGUOUS_AUDIO"
+        has_speech = None
+
     return {
         "readable": True,
-        "duration_sec": round(n_frames / max(1, framerate), 3),
+        "duration_sec": round((len(samples) / max(1, n_ch)) / max(1, framerate), 3),
         "rms_dbfs": round(dbfs, 2),
         "active_chunks": active_chunks,
         "total_chunks": total_chunks,
-        "active_signal": dbfs > -52.0 or active_chunks > 0,
+        "envelope_cv": round(env_cv, 4),
+        "active_signal": active,
+        "audio_class": audio_class,
+        "has_speech": has_speech,
+        "window_ms": list(window_ms) if window_ms else None,
     }
 
 
@@ -172,6 +221,7 @@ class MultimodalVerifier:
         expected_address_pattern: str | None = None,
     ) -> MultimodalVerificationResult:
         script_diag = detect_copy_scripts(ad_copy)
+        copy_has_addr = detect_address_in_text(ad_copy or "")
         if not media_paths:
             return MultimodalVerificationResult(
                 ad_id=ad_id,
@@ -179,8 +229,8 @@ class MultimodalVerifier:
                 asset_sha256s=(),
                 crop_top_pct=crop_top_pct,
                 window_ms=window_ms,
-                address_state=ObservationState.CONFIRMED_ABSENT,
-                address_details=("No visual asset attached.",),
+                address_state=ObservationState.DETECTED if copy_has_addr else ObservationState.CONFIRMED_ABSENT,
+                address_details=(ad_copy.strip(),) if (copy_has_addr and ad_copy) else ("No visual asset attached.",),
                 audio_state=ObservationState.CONFIRMED_ABSENT,
                 audio_rms_dbfs=None,
                 script_diagnostics=script_diag,
@@ -209,12 +259,15 @@ class MultimodalVerifier:
 
         first_ext = resolved_paths[0].suffix.lower()
         if first_ext == ".wav":
-            aud = analyze_wav_audio(resolved_paths[0])
-            a_state = (
-                ObservationState.INSPECTION_FAILED
-                if not aud["readable"]
-                else (ObservationState.DETECTED if aud["active_signal"] else ObservationState.CONFIRMED_ABSENT)
-            )
+            aud = analyze_wav_audio(resolved_paths[0], window_ms=window_ms)
+            if not aud["readable"]:
+                a_state = ObservationState.INSPECTION_FAILED
+            elif aud.get("audio_class") == "AMBIGUOUS_AUDIO":
+                a_state = ObservationState.CONFLICTING
+            elif aud["active_signal"]:
+                a_state = ObservationState.DETECTED
+            else:
+                a_state = ObservationState.CONFIRMED_ABSENT
             return MultimodalVerificationResult(
                 ad_id=ad_id,
                 media_type="audio",
@@ -227,12 +280,17 @@ class MultimodalVerifier:
                 audio_rms_dbfs=aud["rms_dbfs"],
                 script_diagnostics=script_diag,
                 quality_metrics={"audio": aud},
+                uncertainties=("ambiguous_audio_modulation",) if a_state == ObservationState.CONFLICTING else (),
             )
 
         if first_ext in {".mp4", ".mov", ".webm", ".mkv"}:
             return self._verify_video(ad_id, resolved_paths[0], digests, crop_top_pct, window_ms, inspect_audio, script_diag)
 
-        return self._verify_images(ad_id, resolved_paths, digests, crop_top_pct, window_ms, script_diag, expected_address_pattern)
+        res_img = self._verify_images(ad_id, resolved_paths, digests, crop_top_pct, window_ms, script_diag, expected_address_pattern)
+        if copy_has_addr and ad_copy:
+            merged_details = tuple(dict.fromkeys(list(res_img.address_details) + [ad_copy.strip()]))
+            return MultimodalVerificationResult(**{**res_img.__dict__, "address_state": ObservationState.DETECTED, "address_details": merged_details})
+        return res_img
 
     def _verify_images(
         self,
@@ -364,7 +422,12 @@ class MultimodalVerifier:
                 if res.returncode == 0 and wav.exists() and wav.stat().st_size > 44:
                     aud_info = analyze_wav_audio(wav)
                     rms_db = aud_info.get("rms_dbfs")
-                    aud_state = ObservationState.DETECTED if aud_info.get("active_signal") else ObservationState.CONFIRMED_ABSENT
+                    if aud_info.get("audio_class") == "AMBIGUOUS_AUDIO":
+                        aud_state = ObservationState.CONFLICTING
+                    elif aud_info.get("active_signal"):
+                        aud_state = ObservationState.DETECTED
+                    else:
+                        aud_state = ObservationState.CONFIRMED_ABSENT
                 else:
                     aud_state = ObservationState.INSPECTION_FAILED
             return MultimodalVerificationResult(

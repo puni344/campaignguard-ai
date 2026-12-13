@@ -45,11 +45,11 @@ def evaluate_escalation_triggers(cert: DecisionCertificate, ambiguous_requiremen
     # Determine final disposition without inflating partial verification
     if any("Budget conservation violation" in t or "Guardrail failure" in t or "Conflicting evidence" in t or "alters optimal" in t or "Exclusion conflict" in t for t in triggers):
         return DecisionDisposition.HUMAN_REVIEW_REQUIRED, tuple(triggers)
-    if not cert.selected_allocations and cert.solver_status == "INFEASIBLE":
-        return DecisionDisposition.NO_FEASIBLE_ALLOCATION, tuple(triggers)
     if triggers:
-        if any("Unverified claim" in t or "Unresolved" in t.lower() or "Unknown experiment" in t or "Ambiguous" in t for t in triggers):
+        if any("Unverified claim" in t or "Unresolved" in t.lower() or "Unknown experiment" in t or "Ambiguous" in t or "unresolved" in t.lower() for t in triggers):
             return DecisionDisposition.INSUFFICIENT_EVIDENCE if not cert.selected_allocations else DecisionDisposition.RECOMMENDATION_WITH_LIMITATIONS, tuple(triggers)
+    if not cert.selected_allocations and cert.solver_status in ("INFEASIBLE", "NO_ELIGIBLE_CANDIDATES", "NO_ELIGIBLE_OPTIONS"):
+        return DecisionDisposition.NO_FEASIBLE_ALLOCATION, tuple(triggers)
     return DecisionDisposition.VERIFIED_RECOMMENDATION, ()
 
 

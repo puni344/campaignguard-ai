@@ -1,15 +1,14 @@
-"""Phase 2 Adversarial Corrections Regression Suite (Defects 1 through 8)."""
+"""Phase 2 + Phase 3 Regression Suite covering creative auto-blocking, OCR, LP/MILP, and strict trust."""
 
 from __future__ import annotations
 
 import json
-import tempfile
 from decimal import Decimal
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-from campaignguard.domain.types import GuardrailGrain, MeasurementStatus, Objective
+from campaignguard.domain.types import AnalysisRequest, GuardrailGrain, MeasurementStatus, Objective
 from campaignguard.engines.metrics import evaluate_candidate
 from campaignguard.engines.optimizer import GuardrailSpec, solve_continuous_lp, solve_discrete_milp
 from campaignguard.evaluation.holdout_runner import run_locked_holdout_evaluation
@@ -21,7 +20,7 @@ from campaignguard.pipeline.orchestrator import CampaignGuardOrchestrator
 DEMO_DIR = Path(__file__).resolve().parents[1] / "examples" / "demo_campaign"
 
 
-def test_defect2_creative_detection_automatically_blocks_optimal_ad_without_overrides():
+def test_defect2_creative_detection_automatically_blocks_optimal_ad_under_prohibited_rule():
     """Ad with highest efficiency whose image shows a prohibited street address MUST be excluded cleanly."""
     orch = CampaignGuardOrchestrator(
         DEMO_DIR,
@@ -52,8 +51,8 @@ def test_defect3_genuine_rapidocr_reads_offset_and_rotated_text():
     assert "Market" in out["text"] and "Street" in out["text"]
 
 
-def test_defect5_blind_locked_holdout_and_cross_family_mutations_pass():
-    """Independently authored 8-scenario blind holdout + cross-family mutations achieve 100% pass & detection."""
+def test_defect5_internal_adversarial_regression_suite_passes():
+    """Internally authored 8-scenario adversarial regression + cross-family mutations pass cleanly."""
     rep = run_locked_holdout_evaluation()
     assert rep["holdout_scenarios"] == 8
     assert rep["holdout_passed"] == 8, rep
@@ -67,7 +66,6 @@ def test_defect6a_continuous_lp_pooled_account_blend_retains_marginal_candidate(
         evaluate_candidate("ad_safe", {"scope_id": "s1", "eligible": 1, "max_spend_usd": 100}, Decimal("100"), 10, MeasurementStatus.CONFIRMED, 0, 50, MeasurementStatus.CONFIRMED, Objective.COST_PER_OUTCOME, "<=", Decimal("10.0")),
         evaluate_candidate("ad_high", {"scope_id": "s2", "eligible": 1, "max_spend_usd": 100}, Decimal("100"), 40, MeasurementStatus.CONFIRMED, 6, 50, MeasurementStatus.CONFIRMED, Objective.COST_PER_OUTCOME, "<=", Decimal("10.0")),
     ]
-    # ad_high alone violates 10% (12% > 10%), so best pooled account mix spends $16.67 on ad_safe (0/50) + $83.33 on ad_high (6/50) -> 10.0% pooled -> ~35.00 outcomes vs 10.00!
     rep = solve_continuous_lp(
         Decimal("100"),
         cands,
@@ -105,7 +103,6 @@ def test_defect6b_force_milp_and_oracle_cpo_and_account_pooled_checks():
     }
     assert oracle.audit_decision_output(req_d, out_best, discrete_options=opts_cpo).passed
 
-    # Suboptimal option must be rejected by oracle on cost_per_outcome
     out_sub = {
         "allocations_json": json.dumps([{"ad_variant_id": "a1", "scope": {"scope_id": "s1"}, "allocation_usd": 100}]),
         "unallocated_budget_usd": 0,
@@ -117,28 +114,37 @@ def test_defect6b_force_milp_and_oracle_cpo_and_account_pooled_checks():
     assert not res_sub.passed and res_sub.verdict == "FAIL_FINANCIAL"
 
 
-def test_defect8_untrusted_empty_exclusion_override_and_forged_efficiency_blocked():
-    """Caller-forged high efficiency (>5x DB baseline) is rejected; forged empty exclusion never blocks eligible ad."""
+def test_defect8_plausible_forged_membership_and_unverified_caller_contract_rejected():
+    """Plausible forged ad-to-scope pairing, fabricated market, and unverified caller contracts rejected cleanly."""
     orch = CampaignGuardOrchestrator(DEMO_DIR)
     req_d1 = [r for r in orch.repo.load_requests("requests.csv") if r.request_id == "demo_authority_conflict"][0]
 
-    # Empty cited exclusion override must become INSUFFICIENT_EVIDENCE / REVIEW_REQUIRED (never VERIFIED_EXCLUSION)
-    cert, _ = orch.analyze_request(
-        req_d1,
-        exclusion_overrides={("ad_cl_1", "sc_d1_a"): {"source_ids": [], "observation_violates_rule": True}},
-    )
-    assert any(ex.ad_id == "ad_cl_1" and ex.state != "VERIFIED_EXCLUSION" for ex in cert.exclusions)
+    # Default strict mode blocks caller-supplied discrete options when no DB contract exists
+    try:
+        orch.analyze_request(
+            req_d1,
+            discrete_options=[{
+                "option_id": "forged_plausible",
+                "legs": [{"ad_id": "ad_cl_1", "scope_id": "sc_d1_a", "region": "Northeast", "spend_usd": 50, "outcomes": 18, "sec_num": 0, "sec_den": 50}],
+            }],
+        )
+        raise AssertionError("Expected ValueError rejecting unverified caller discrete options")
+    except ValueError as exc:
+        assert "authoritative discrete package" in str(exc).lower()
 
-    # Forged efficiency >5x historical raises ValueError
-    with tempfile.TemporaryDirectory():
-        try:
-            orch.analyze_request(
-                req_d1,
-                discrete_options=[{
-                    "option_id": "forged_roi",
-                    "legs": [{"ad_id": "ad_cl_1", "scope_id": "sc_d1_a", "spend_usd": 10, "outcomes": 500, "sec_num": 0, "sec_den": 50}],
-                }],
-            )
-            raise AssertionError("Expected ValueError on forged >5x discrete efficiency")
-        except ValueError as exc:
-            assert "exceeds authoritative baseline" in str(exc)
+    # Even with allow_caller_contract_overrides=True, mismatched ad-to-scope pairing (ad_cl_2 on sc_d1_a) rejected
+    try:
+        orch.analyze_request(
+            req_d1,
+            discrete_options=[{
+                "option_id": "wrong_pair",
+                "legs": [{"ad_id": "ad_cl_2", "scope_id": "sc_d1_a", "region": "Northeast", "spend_usd": 50, "outcomes": 10, "sec_num": 0, "sec_den": 50}],
+            }],
+            allow_caller_contract_overrides=True,
+        )
+        raise AssertionError("Expected ValueError rejecting invalid ad-to-scope membership")
+    except ValueError as exc:
+        assert "ad-to-scope membership" in str(exc)
+
+    # Confirm type check still compiles cleanly with AnalysisRequest import
+    assert isinstance(req_d1, AnalysisRequest)

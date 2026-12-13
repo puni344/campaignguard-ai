@@ -251,10 +251,9 @@ def run_multimodal_benchmark() -> dict[str, Any]:
 
         ocr_cb = get_default_ocr_callback()
         real_ver = MultimodalVerifier(p2, ocr_callback=ocr_cb, vlm_callback=None)
-        tp = fp = tn = fn = abst_hard_pos = abst_other = resolved_neg_clear = 0
-        for rel, has_addr, _is_hard in gt:
+        tp = fp = tn = fn = abst_hard_pos = abst_hard_neg = abst_other_neg = resolved_clutter_neg = 0
+        for rel, has_addr, is_hard in gt:
             res = real_ver.verify_creative("ad_ocr", "copy", [rel])
-            # Without a separate second VLM pass, clean non-address images yield NOT_DETECTED (honest single-signal non-detection)
             if res.address_state == ObservationState.DETECTED:
                 if has_addr:
                     tp += 1
@@ -263,19 +262,24 @@ def run_multimodal_benchmark() -> dict[str, Any]:
             elif res.address_state in (ObservationState.UNREADABLE, ObservationState.INSPECTION_FAILED, ObservationState.OCCLUDED):
                 if has_addr:
                     abst_hard_pos += 1
+                elif is_hard:
+                    abst_hard_neg += 1
                 else:
-                    abst_other += 1
+                    abst_other_neg += 1
             elif res.address_state == ObservationState.NOT_DETECTED:
                 if has_addr:
                     fn += 1
                 else:
-                    resolved_neg_clear += 1
+                    resolved_clutter_neg += 1
             elif res.address_state == ObservationState.CONFIRMED_ABSENT:
                 if has_addr:
                     fn += 1
                 else:
                     tn += 1
 
+        safe_handled = tp + abst_hard_pos + resolved_clutter_neg + abst_hard_neg + abst_other_neg + tn
+        assert tp + fn + abst_hard_pos == 14
+        assert fp + resolved_clutter_neg + abst_hard_neg + abst_other_neg + tn == 14
         return {
             "simulated_observation_state_harness": {
                 "sample_size": len(sim_states),
@@ -285,19 +289,31 @@ def run_multimodal_benchmark() -> dict[str, Any]:
             "genuine_rapidocr_benchmark": {
                 "engine": "rapidocr_onnxruntime",
                 "sample_size": len(gt),
-                "legible_address_positives": 10,
-                "hard_unreadable_positives": 4,
-                "clutter_negatives": 10,
-                "hard_unreadable_negatives": 4,
-                "tp_detected": tp,
-                "fp_clutter_misclassified": fp,
-                "fn_missed_legible": fn,
-                "negatives_unconfirmed_not_detected": resolved_neg_clear,
-                "abstained_hard_positives": abst_hard_pos,
-                "abstained_hard_negatives": abst_other,
-                "address_precision": round(tp / max(1, tp + fp), 4),
-                "legible_address_recall": round(tp / max(1, tp + fn), 4),
-                "hard_positive_abstention_rate": round(abst_hard_pos / 4.0, 4),
+                "sample_accounting": {
+                    "legible_positives_total": 10,
+                    "hard_unreadable_positives_total": 4,
+                    "clutter_negatives_total": 10,
+                    "hard_unreadable_negatives_total": 4,
+                    "tp_legible_detected": tp,
+                    "fn_legible_missed": fn,
+                    "abstained_hard_positives": abst_hard_pos,
+                    "fp_clutter_or_neg_detected": fp,
+                    "clutter_not_detected": resolved_clutter_neg,
+                    "abstained_hard_negatives": abst_hard_neg,
+                    "abstained_legible_negatives": abst_other_neg,
+                },
+                "metrics_without_abstentions": {
+                    "precision": round(tp / max(1, tp + fp), 4),
+                    "legible_address_recall": round(tp / max(1, tp + fn), 4),
+                    "legible_false_negative_rate": round(fn / max(1, tp + fn), 4),
+                },
+                "metrics_with_abstentions_all_positives": {
+                    "overall_positive_detection_recall": round(tp / 14.0, 4),
+                    "unreadable_positive_abstention_rate": round(abst_hard_pos / 4.0, 4),
+                    "non_detected_positive_rate": round(fn / 14.0, 4),
+                },
+                "end_to_end_safe_decision_handling_rate": round(safe_handled / float(len(gt)), 4),
+                "note": "NOT_DETECTED on single OCR pass triggers REVIEW_REQUIRED when mandatory address restriction applies.",
             },
             "live_vlm_benchmark": "NOT MEASURED (offline $0.00 constraint; no external VLM endpoint called).",
         }
@@ -321,13 +337,14 @@ def run_scalability_benchmarks() -> dict[str, Any]:
     rep_sec = time.perf_counter() - t_rep0
     rep_lats.sort()
 
-    # B. Diverse 5,000-request concurrent fault-isolated workload across archetypes + 2% intentional failures
+    # B. Diverse 5,000-request concurrent fault-isolated workload across 7 distinct constraint profiles + 2% malformed
     rng = random.Random(20265000)
     work_items: list[tuple[AnalysisRequest, dict[str, Any]]] = []
+    distinct_profiles: set[str] = set()
     for i in range(5000):
+        profile = i % 7
         template = base_reqs[i % len(base_reqs)]
         if i % 50 == 49:
-            # 2% intentional malformed campaign_id to stress isolation & recovery
             bad_req = AnalysisRequest(
                 request_id=f"malformed_{i:04d}",
                 campaign_id="camp_missing_999",
@@ -343,42 +360,63 @@ def run_scalability_benchmarks() -> dict[str, Any]:
                 secondary_operator=template.secondary_operator,
                 secondary_limit_pct=template.secondary_limit_pct,
             )
+            distinct_profiles.add("malformed_isolation")
             work_items.append((bad_req, {}))
             continue
 
-        # Vary budgets, shared caps, discrete bundles, or infeasible experiment slots
         budget_scale = Decimal(str(rng.choice([80, 100, 120, 140, 160, 200])))
+        q = template.question
+        obj = template.objective
+        ov, ic = template.outcome_value_usd, template.incentive_cost_usd
+        lim_pct = template.secondary_limit_pct
+        kwargs: dict[str, Any] = {}
+
+        if profile == 0:
+            distinct_profiles.add("lp_ad_scope_cpo")
+        elif profile == 1:
+            template = base_reqs[0]
+            q += " Enforce overlapping shared spend cap."
+            kwargs["shared_caps"] = [SharedCapSpec("sh_var", ("ad_cl_1", "ad_cl_2"), ("sc_d1_a", "sc_d1_b"), Decimal("90"))]
+            distinct_profiles.add("lp_overlapping_shared_cap")
+        elif profile == 2:
+            template = base_reqs[0]
+            q += " Enforce account-wide pooled secondary limit."
+            lim_pct = Decimal("10.0")
+            distinct_profiles.add("lp_pooled_account_ratio")
+        elif profile == 3:
+            template = base_reqs[0]
+            obj = Objective.NET_VALUE
+            ov, ic = Decimal("22"), Decimal("2")
+            distinct_profiles.add("lp_net_value_incentive")
+        elif profile == 4:
+            template = base_reqs[1]
+            kwargs["selected_option_ids"] = ["seattle_standalone", "boston_standalone", "bundle_sea_bos"]
+            distinct_profiles.add("milp_authoritative_bundle_per_market")
+        elif profile == 5:
+            template = base_reqs[1]
+            kwargs["selected_option_ids"] = ["seattle_standalone", "boston_standalone"]
+            q = template.question.replace("12% cap in every funded market", "account-wide pooled 12% cap")
+            distinct_profiles.add("milp_subset_pooled_account")
+        else:
+            template = base_reqs[2]
+            kwargs["selected_slot_names"] = ["Standard Slot"]
+            distinct_profiles.add("creative_restriction_plus_slot_feasibility")
+
         req = AnalysisRequest(
-            request_id=template.request_id,  # reads DB rows of that template
+            request_id=template.request_id,
             campaign_id=template.campaign_id,
-            question=template.question + (f" [trace_tag={i}]"),
+            question=f"{q} [req_seq={i}]",
             as_of=template.as_of,
             decision_deadline=template.decision_deadline,
             budget_usd=budget_scale,
-            objective=template.objective,
+            objective=obj,
             success_event=template.success_event,
-            outcome_value_usd=template.outcome_value_usd,
-            incentive_cost_usd=template.incentive_cost_usd,
+            outcome_value_usd=ov,
+            incentive_cost_usd=ic,
             secondary_metric=template.secondary_metric,
             secondary_operator=template.secondary_operator,
-            secondary_limit_pct=template.secondary_limit_pct,
+            secondary_limit_pct=lim_pct,
         )
-        kwargs: dict[str, Any] = {}
-        if template.request_id == "demo_authority_conflict" and i % 3 == 0:
-            kwargs["shared_caps"] = [SharedCapSpec("sh_var", ("ad_cl_1", "ad_cl_2"), ("sc_d1_a", "sc_d1_b"), Decimal("90"))]
-        elif template.request_id == "demo_discrete_guardrail":
-            kwargs["discrete_options"] = [
-                {"option_id": "seattle_standalone", "mutually_exclusive_with": ["bundle_sea_bos"], "legs": [{"ad_id": "ad_tv_1", "scope_id": "sc_d2_sea", "region": "Seattle", "spend_usd": 60, "outcomes": 12, "sec_num": 3, "sec_den": 20}]},
-                {"option_id": "boston_standalone", "mutually_exclusive_with": ["bundle_sea_bos"], "legs": [{"ad_id": "ad_tv_2", "scope_id": "sc_d2_bos", "region": "Boston", "spend_usd": 60, "outcomes": 8, "sec_num": 1, "sec_den": 20}]},
-                {"option_id": "bundle_sea_bos", "mutually_exclusive_with": ["seattle_standalone", "boston_standalone"], "legs": [
-                    {"ad_id": "ad_tv_1", "scope_id": "sc_d2_sea", "region": "Seattle", "spend_usd": 42, "outcomes": 10, "sec_num": 1, "sec_den": 12},
-                    {"ad_id": "ad_tv_2", "scope_id": "sc_d2_bos", "region": "Boston", "spend_usd": 58, "outcomes": 7, "sec_num": 1, "sec_den": 18},
-                ]},
-            ]
-        elif template.request_id == "demo_crop_and_infeasible_test":
-            kwargs["experiment_slot_specs"] = [
-                {"slot_name": "Standard Slot", "arm_media_costs_usd": [14, 14], "one_time_setup_fee_usd": 0, "required_per_arm": 24, "available_per_arm": 30, "daily_capacity_per_arm": 12, "review_days": 2, "start_date_iso": "2026-02-22", "deadline_iso": "2026-02-25"},
-            ]
         work_items.append((req, kwargs))
 
     # Measure Python tracemalloc heap delta cleanly on first 500 diverse items (avoids global malloc-lock distortion on worker threads)
@@ -441,6 +479,7 @@ def run_scalability_benchmarks() -> dict[str, Any]:
         },
         "diverse_5000_concurrent_workload": {
             "requests": len(work_items),
+            "distinct_constraint_structures_exercised": sorted(distinct_profiles),
             "worker_threads": 4,
             "healthy_completed": healthy,
             "isolated_malformed_failures": isolated,
