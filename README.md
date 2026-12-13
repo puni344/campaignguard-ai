@@ -2,7 +2,7 @@
 
 **Evidence-grounded, multimodal AI decision-support system for advertising performance analysis, constrained LP/MILP budget optimization, typed claim entailment, experiment feasibility verification, and uncertainty-aware human escalation.**
 
-> Transformed from a 24-hour hackathon agent and hardened through two independent adversarial code & evaluation audits (`main` -> `fix/phase2-adversarial-corrections`).
+> Transformed from a 24-hour hackathon agent and hardened through three independent adversarial code, trust-boundary, and blind evaluation audits (`main` -> `fix/phase3-trust-boundary-hardening`).
 
 ---
 
@@ -32,12 +32,13 @@ flowchart LR
 ```
 
 ### Verified Guarantees (Traced in [`docs/claim-audit-matrix.md`](docs/claim-audit-matrix.md))
-- **Canonical `DecisionCertificate` (`domain/certificate.py`):** Allocations, multi-grain guardrails (`ad_scope`, `market`, `account`), joint experiment feasibility, creative exclusions, deterministic fallbacks, and rationales bind to one immutable `digest_sha256`.
+- **Canonical `DecisionCertificate` (`domain/certificate.py`):** Allocations, multi-grain guardrails (`ad_scope`, `market`, `account`), joint experiment feasibility, creative exclusions, deterministic fallbacks, claim verifications, triggers, and `rendered_rationale` bind to one immutable `digest_sha256`.
 - **Genuine `ModelAdapter` Telemetry (`pipeline/llm_adapter.py`, `orchestrator.py`):** Only live external API responses emit `LIVE_GEMINI`; injected `httpx.MockTransport` tests report `MOCKED_PROVIDER`, and deterministic execution reports `SIMULATED_OFFLINE`. Live external key inference remains `NOT MEASURED` at `$0.00` spend.
-- **Creative Findings Enforce Eligibility Automatically (`orchestrator.py`, `multimodal/verifier.py`):** Street-address detection (`DETECTED`) and silent-audio violations auto-exclude offending creatives from both continuous LP and discrete MILP plans; unreadable impactful media escalates to `HUMAN_REVIEW_REQUIRED`.
-- **HiGHS LP / MILP Optimization (`engines/optimizer.py`):** Continuous LP enforces pooled ratio-of-sums `ACCOUNT` / `MARKET` constraints and overlapping shared caps; MILP + Dinkelbach fractional CPO solver scales beyond `N=18` and matches an independent Decimal enumerator `30/30` (`force_milp=True`) across `max_confirmed_outcomes`, `cost_per_outcome`, and `net_value`.
-- **Independent Reference Oracle (`evaluation/independent_oracle.py`):** Zero shared imports with `campaignguard.engines`, `report_authority`, or `requirements`; detects `25 / 25` cross-family mutations (`0 / 8` false rejections) across `8 / 8` blind locked holdout scenarios.
-- **Persistent Digest-Bound Reviews & Security Firewall (`storage/review_store.py`, `security/guards.py`):** SQLite persists human reviews bound strictly to exact `certificate_digest` and state transitions (token-enforced when `CAMPAIGNGUARD_REVIEW_TOKEN` is set; explicitly `UNAUTHENTICATED_LOCAL_DEV` otherwise), backed by `?mode=ro` parameterized SQLite, `Path.is_relative_to`, prompt-injection flags, and CSV formula escaping.
+- **Authoritative SQLite Contracts (`storage/contracts.py`, `storage/sqlite_repo.py`):** Normalized `discrete_packages.sqlite`, `experiment_contracts.sqlite`, and `creative_restrictions.sqlite` govern package pricing, ad-to-scope membership, experiment slot capacity/deadlines, and placement-specific rules (`validate_discrete_contract_structure`, `validate_experiment_contract_specs`); untrusted caller `exclusion_overrides` are rejected (`HTTP 422`).
+- **Restriction-Specific Per-Placement Entailment (`orchestrator.py`, `multimodal/verifier.py`):** Explicit permitted/prohibited/superseded creative rules, delivery-aligned `window_ms` audio inspection (`SPEECH_LIKELY` vs `NON_SPEECH_TONE`), and OCR address matching enforce per-`(ad_id, scope_id)` eligibility automatically while routing `NOT_DETECTED` / `UNREADABLE` / missing mandatory media to `HUMAN_REVIEW_REQUIRED` (instead of silent compliance).
+- **HiGHS LP / MILP Optimization (`engines/optimizer.py`):** Continuous LP enforces pooled ratio-of-sums `ACCOUNT` / `MARKET` constraints, trims sub-cent positive overspend cleanly, and respects overlapping shared caps; MILP + Dinkelbach fractional CPO solver applies exact-`Decimal` no-good cuts and matches an independent Decimal enumerator `30/30` (`force_milp=True`) across `max_confirmed_outcomes`, `cost_per_outcome`, and `net_value`.
+- **Independent Reference Oracle (`evaluation/independent_oracle.py`):** Zero shared imports with `campaignguard.*` (`ast`-verified); independently inspects SQLite tables, continuous pooled ratios, unknown experiment capacities, rationale consistency, and creative finding placements, detecting `25 / 25` cross-family mutations (`0 / 8` false rejections) across `8 / 8` internal regression scenarios alongside our separate `34`-test independent blind suite.
+- **Transactional Auth-Gated Workbench (`storage/review_store.py`, `api/app.py`):** SQLite `BEGIN IMMEDIATE` transactions persist complete certificate JSON snapshots, TOCTOU override watermarks, stale/superseded rejection (`409`), and server-mapped principal auth (`SERVER_PRINCIPAL_TOKEN` via `CAMPAIGNGUARD_REVIEW_PRINCIPALS_JSON` or `SHARED_TOKEN_RESTRICTED_DEMO` via `CAMPAIGNGUARD_REVIEW_TOKEN`, gating `POST /api/analyze`, `POST /api/review`, `POST /api/override`, and sensitive `GET` endpoints; explicitly labeled `LOCAL_DEMO_UNAUTHENTICATED` / `local_demo_only=True` when unconfigured).
 
 ---
 
@@ -64,11 +65,12 @@ uvicorn campaignguard.api.app:app --reload
 
 ## Measured Verification Summary (`$0.00` Live Spend)
 
-- **Automated Tests:** `34 / 34` pytest + Hypothesis + RapidOCR + Holdout + API integration tests passed, Ruff `0` errors.
-- **Genuine ONNX OCR (`RapidOcrEngine`, `N = 28`):** `Precision = 1.0`, `Legible Address Recall = 0.70` (`7/10` legible caught across rotated/accented/low-JPEG samples; `0/10` clutter FPs), `Hard-Positive Abstention = 1.0` (`4/4` `UNREADABLE`). *(Live external VLM recall: `NOT MEASURED`; callback harness: `N = 3` simulated state routing).*
-- **Blind Locked Holdout (`N = 8` + `25` Cross-Family Mutations):** `8 / 8` passed (`semantic_accuracy = 1.0`), `25 / 25` mutations detected (`0` escaped), `0 / 8` false rejections.
+- **Automated Tests:** `73 / 73` pytest + Hypothesis + RapidOCR + Holdout + API integration + independent blind suite tests passed (`23.84s`), Ruff `0` errors.
+- **Independent Blind Suite (`tests/test_phase3_independent_blind_suite.py`):** `34 / 34` adversarial tests (authored in an isolated context across 10 trust-boundary, entailment, optimizer, rationale, and race categories) passed after remediation (`11 passed, 23 failed` on baseline `0baa28b` / pre-fix).
+- **Genuine ONNX OCR (`RapidOcrEngine`, `N = 28`):** Without abstentions: `Precision = 1.0`, `Legible Address Recall = 0.70` (`7/10` caught; `3/10` missed under rotation/accent/low-JPEG; `0/10` clutter FPs). Including all `14` positive cases with abstentions: `Overall Positive Detection Recall = 0.50` (`7/14`), `Unreadable Positive Abstention = 1.0` (`4/4`), `Non-Detected Positive Rate = 0.2143` (`3/14`), `End-to-End Safe Decision Handling Rate = 0.8929`. *(Live external VLM recall: `NOT MEASURED`; callback harness: `N = 3` simulated state routing).*
+- **Internal Adversarial Regression Suite (`N = 8` + `25` Cross-Family Mutations):** `8 / 8` passed (`semantic_accuracy = 1.0`, `2` abstention escalations), `25 / 25` mutations detected (`0` escaped), `0 / 8` false rejections.
 - **Forced MILP vs Independent Pure-Decimal Enumerator (`30` trials, `3` objectives):** `30 / 30` exact matches (`optimality_gap = 0.0`).
-- **Diverse 5,000-Request Concurrent Load (`4` threads, `2%` injected faults):** `4,900` healthy + `100` isolated failures (`0` unexpected errors), `4,416.1 cases/min`, `p95 = 115.05 ms`, `OS RSS 169.95 -> 207.82 MB`. *(Offline deterministic/LP load; does not reflect live Gemini network quotas.)*
+- **Diverse 5,000-Request Concurrent Load (`4` threads, `2%` injected faults):** `4,900` healthy across 7 distinct constraint profiles + `100` isolated malformed failures (`0` unexpected errors), `6,203.8 cases/min`, `p95 = 45.97 ms`, `OS RSS 167.31 -> 205.77 MB` (`tracemalloc peak 0.89 MB`). *(Offline deterministic/LP load; does not reflect live Gemini network quotas.)*
 
 ---
 

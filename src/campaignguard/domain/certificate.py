@@ -113,6 +113,7 @@ class DecisionCertificate:
     provenance: dict[str, Any] = field(default_factory=dict)
     execution_telemetry: dict[str, Any] = field(default_factory=dict)
     certificate_version: int = 1
+    rendered_rationale: str = ""
 
     @property
     def total_allocated_usd(self) -> Decimal:
@@ -154,7 +155,12 @@ class DecisionCertificate:
             "experiment_slots": self.experiment_slots,
             "comparisons": self.comparisons,
             "creative_findings": self.creative_findings,
+            "claims": self.claims,
+            "claim_verifications": self.claim_verifications,
             "disposition": self.disposition,
+            "uncertainty_notes": self.uncertainty_notes,
+            "review_triggers": self.review_triggers,
+            "rendered_rationale": self.rendered_rationale,
             "solver_name": self.solver_name,
             "solver_status": self.solver_status,
             "certificate_version": self.certificate_version,

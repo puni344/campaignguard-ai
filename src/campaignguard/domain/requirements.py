@@ -26,8 +26,12 @@ class ExtractedRequirementSpec:
     required_crop_top_pct: float | None = None
     requires_playback_window: bool = False
     window_mode: str = "unrestricted"  # "unrestricted" | "exact" | "restricted_subinterval"
+    default_window_ms: tuple[int, int] | None = None
     per_ad_windows_ms: dict[str, tuple[int, int]] = field(default_factory=dict)
     required_copy_script: str | None = None
+    permitted_addresses: tuple[str, ...] = ()
+    has_address_restriction: bool = False
+    audio_rule_mode: str = "none"  # "none" | "audio_speech" | "audio_any"
     guardrail_grains: tuple[GuardrailGrain, ...] = (GuardrailGrain.AD_SCOPE,)
     per_market_limit_pct: Decimal | None = None
     has_test_pricing: bool = False
@@ -50,7 +54,7 @@ _WINDOW_PAIR_RE = re.compile(
     re.IGNORECASE,
 )
 _CLAUSE_SPLIT_RE = re.compile(
-    r"\s*(?:,?\s+\b(?:but|however|although|though|yet|while|whereas|except|unless)\b|;)\s+|\s*,\s+(?=(?:do\s+not|don't|never|avoid|exclude|keep|also)\b)|\s+\band\b\s+(?=(?:do\s+not|don't|never|must\s+not|no\s+|design|propose|specify|recommend|split|outline|run|conduct)\b)",
+    r"\s*(?:,?\s+\b(?:but|however|although|though|yet|while|whereas|except|unless)\b|;)\s+|\s*,\s+(?=(?:do\s+not|don't|never|avoid|exclude|keep|also|only\s+(?:split|design|propose|specify|recommend|run))\b)|\s*(?:,\s*)?\band\b\s+(?=(?:do\s+not|don't|never|must\s+not|no\s+|design|propose|specify|recommend|split|outline|run|conduct|only\s+(?:split|design|propose|specify|recommend|run|conduct))\b)",
     re.IGNORECASE,
 )
 _NEG_CUE_RE = re.compile(
@@ -174,14 +178,73 @@ def extract_requirements(
     has_deadline = bool(re.search(r"\b(?:result\s+date|decision\s+deadline|review\s+days|delivery\s+days|in\s+time\s+for)\b", ql))
     is_discrete = bool(re.search(r"\b(?:fixed|non-proratable|standalone\s+option|bundle|discrete\s+booking|all-or-nothing)\b", ql))
     worst_case = bool(re.search(r"\b(?:worst[- ]case|unresolved|adjudicated)\b", ql))
-    cond_zero = bool(re.search(r"\bonly\s+if\b[^.!?]{0,80}\b(?:settled|confirmed)\b[^.!?]{0,40}\bzero\b", ql))
+    cond_zero = bool(
+        re.search(
+            r"\bonly\s+if\b[^.!?]{0,80}\b(?:settled|confirmed)\b[^.!?]{0,40}\bzero\b"
+            r"|\bonly\b[^.!?]{0,60}\bif\b[^.!?]{0,80}\b(?:settled|confirmed|conversions|outcomes)\b[^.!?]{0,40}\bzero\b",
+            ql,
+        )
+    )
 
     req_media = bool(_MEDIA_GEN_RE.search(ql)) or (crop_top is not None)
     req_audio = bool(_AUDIO_GEN_RE.search(ql))
 
+    # Audio restriction distinction: speech-only vs all audible sound
+    if re.search(r"\b(?:no\s+(?:spoken|voice|speech|narration)|without\s+(?:spoken|voice|narration)|speech[- ]free)\b", ql):
+        audio_rule_mode = "audio_speech"
+    elif re.search(r"\b(?:silent|soundless|mute|no\s+audio|no\s+sound)\b", ql):
+        audio_rule_mode = "audio_any"
+    else:
+        audio_rule_mode = "none"
+
+    # Explicit permitted vs prohibited address policy signals
+    perm_addrs: list[str] = []
+    for pm in re.finditer(
+        r"\bonly\s+(?:flagship\s+storefront\s+|storefront\s+|address\s+)?(\d{1,5}\s+[A-Za-z0-9 .'-]{3,40}?)\s+is\s+permitted\b",
+        text,
+        re.IGNORECASE,
+    ):
+        perm_addrs.append(pm.group(1).strip())
+    for pm in re.finditer(
+        r"\b(?:permitted|authorized)\s+(?:storefront\s+)?address(?:es)?\s*(?:is|are|:)\s*([0-9A-Za-z .,'-]{4,50}?)(?:[.!;\n]|$)",
+        text,
+        re.IGNORECASE,
+    ):
+        perm_addrs.append(pm.group(1).strip())
+
+    has_addr_rule = bool(perm_addrs) or bool(
+        re.search(
+            r"\b(?:prohibit\w*\s+(?:street\s+)?address|wrong\s+address|banned\s+address|street\s+address\s+restriction|address\s+restriction|hide\s+[^.!?]{0,30}address|no\s+(?:physical\s+|street\s+)?address)\b",
+            ql,
+        )
+    )
+
+    # Playback windows: pair ("0s-3s") or opening ("first 3 seconds"), both global and per-ad
     req_win = False
     win_mode = "unrestricted"
-    if _WINDOW_PAIR_RE.search(ql) and re.search(r"\b(?:served|only\s+the|restricted\s+to|played)\b", ql):
+    default_win: tuple[int, int] | None = None
+    per_ad_wins: dict[str, tuple[int, int]] = {}
+
+    m_wp = _WINDOW_PAIR_RE.search(ql)
+    m_first = re.search(r"\bfirst\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b", ql)
+    if re.search(r"\b(?:served|only\s+(?:in|during|the)|restricted\s+to|played)\b", ql) and (m_wp or m_first):
+        req_win = True
+        win_mode = "restricted_subinterval"
+        if m_wp:
+            default_win = (int(float(m_wp.group(1)) * 1000), int(float(m_wp.group(2)) * 1000))
+        elif m_first:
+            default_win = (0, int(float(m_first.group(1)) * 1000))
+
+    for am in re.finditer(
+        r"\b(ad_[a-z0-9_]+)\b[^.!?\n]{0,60}?(?:(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\s*(?:-|to|through)\s*(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)|\bfirst\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?))",
+        text,
+        re.IGNORECASE,
+    ):
+        aid_tok = am.group(1)
+        if am.group(2) and am.group(3):
+            per_ad_wins[aid_tok] = (int(float(am.group(2)) * 1000), int(float(am.group(3)) * 1000))
+        elif am.group(4):
+            per_ad_wins[aid_tok] = (0, int(float(am.group(4)) * 1000))
         req_win = True
         win_mode = "restricted_subinterval"
 
@@ -199,7 +262,12 @@ def extract_requirements(
         required_crop_top_pct=crop_top,
         requires_playback_window=req_win,
         window_mode=win_mode,
+        default_window_ms=default_win,
+        per_ad_windows_ms=per_ad_wins,
         required_copy_script=copy_script,
+        permitted_addresses=tuple(perm_addrs),
+        has_address_restriction=has_addr_rule,
+        audio_rule_mode=audio_rule_mode,
         guardrail_grains=tuple(grains),
         per_market_limit_pct=per_mkt_pct,
         has_test_pricing=has_pricing,

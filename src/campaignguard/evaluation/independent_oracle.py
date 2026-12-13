@@ -1,9 +1,10 @@
-"""Phase 8: Genuinely independent evaluation oracle.
+"""Phase 8 + Phase 3 Hardened Genuinely Independent Evaluation Oracle.
 
-DESIGN INVARIANT: This module NEVER imports `campaignguard.engines.*`,
-`campaignguard.storage.report_authority`, or `campaignguard.domain.requirements`.
-All SQL reconstruction, constraint checks, discrete enumeration, and rationale
-contradiction audits are implemented independently from first principles.
+DESIGN INVARIANT: This module NEVER imports `campaignguard.*` (`engines`,
+`storage.report_authority`, `domain.requirements`, etc.).
+All SQL reconstruction, delivery/outcome/secondary validation, constraint checks,
+discrete enumeration, and rationale contradiction audits are implemented
+independently from first principles.
 """
 
 from __future__ import annotations
@@ -40,8 +41,22 @@ def _d(val: Any) -> Decimal:
     return out
 
 
+def _d_norm_str(val: Any) -> str:
+    d = _d(val)
+    if d == d.to_integral_value():
+        return str(int(d))
+    return format(d.normalize(), "f")
+
+
+def _ind_rate_ok(nm: int, dn: int, op: str, lim: Decimal) -> bool:
+    if dn <= 0:
+        return False
+    lhs, rhs = Decimal(nm) * Decimal("100"), lim * Decimal(dn)
+    return lhs <= rhs if op == "<=" else lhs >= rhs
+
+
 class IndependentReferenceOracle:
-    """Separate SQL + independent mathematical reference evaluator."""
+    """Separate SQL + independent mathematical & evidence reference evaluator."""
 
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = Path(data_dir).resolve()
@@ -98,9 +113,12 @@ class IndependentReferenceOracle:
         discrete_options: list[dict[str, Any]] | None = None,
         experiment_slots: list[dict[str, Any]] | None = None,
     ) -> IndependentAuditResult:
-        """Independently check budget conservation, eligibility, exclusions, discrete optimality, feasibility, entailment & rationale."""
+        """Independently check budget, delivery pairings, outcome/guardrail math, discrete optimality, feasibility & rationale."""
         req_id = str(request["case_id"])
         budget = _d(request["budget_usd"])
+        lim = _d(request.get("secondary_limit_pct", 100))
+        op = str(request.get("secondary_operator", "<="))
+        obj_mode = str(request.get("objective", "cost_per_outcome"))
         checks = {
             "budget_conserved": True,
             "scope_eligible": True,
@@ -123,96 +141,208 @@ class IndependentReferenceOracle:
         tot_alloc = sum((_d(a["allocation_usd"]) for a in allocs), Decimal("0"))
         if any(_d(a["allocation_usd"]) <= 0 for a in allocs) or unalloc < 0:
             checks["budget_conserved"] = False
-            findings.append("Negative allocation or unallocated budget.")
+            findings.append("Negative or zero allocation or negative unallocated budget.")
         if abs((tot_alloc + unalloc) - budget) > Decimal("0.01"):
             checks["budget_conserved"] = False
             findings.append(f"Budget conservation broken: {tot_alloc} + {unalloc} != {budget}")
 
-        # Check scope eligibility independently via SQLite snapshot if provided
+        # Independent SQLite snapshot verification: scopes, exact (ad_id, scope_id) deliveries, signed outcomes & secondary limits
         if db_snapshot is not None:
             scopes = db_snapshot.get("scopes", {})
+            delivs = db_snapshot.get("deliveries") or []
+            outs_raw = db_snapshot.get("outcomes") or []
+            secs_raw = db_snapshot.get("secondary") or []
+
+            deliv_by_pair: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for d in delivs:
+                deliv_by_pair.setdefault((str(d["ad_id"]), str(d["scope_id"])), []).append(d)
+
+            def _ind_best_outcome(did: str) -> tuple[str, int | None]:
+                cand_o = [o for o in outs_raw if str(o["delivery_id"]) == did]
+                if not cand_o:
+                    return ("unavailable", None)
+                signed = [o for o in cand_o if "signed" in str(o.get("measurement_definition") or "").lower()]
+                pool = signed if signed else cand_o
+                best = max(pool, key=lambda x: (str(x.get("reported_on") or ""), str(x.get("report_id") or "")))
+                return (str(best.get("stage") or "outcome").lower(), int(best["count"]) if best.get("count") is not None else None)
+
             for a in allocs:
-                sid = a["scope"]["scope_id"]
+                aid = str(a["ad_variant_id"])
+                sid = str(a["scope"]["scope_id"])
+                amt = _d(a["allocation_usd"])
                 if sid not in scopes or int(scopes[sid].get("eligible", 0)) != 1:
                     checks["scope_eligible"] = False
                     findings.append(f"Funded scope {sid} missing or ineligible in independent DB check.")
-                elif scopes[sid].get("max_spend_usd") is not None and _d(a["allocation_usd"]) > _d(scopes[sid]["max_spend_usd"]):
+                    continue
+                if scopes[sid].get("max_spend_usd") is not None and amt > _d(scopes[sid]["max_spend_usd"]):
                     checks["scope_eligible"] = False
-                    findings.append(f"Funded spend ${a['allocation_usd']} exceeds scope {sid} cap.")
+                    findings.append(f"Funded spend ${amt} exceeds scope {sid} cap.")
 
-        # Independent rationale consistency audit (catches case_442 & case_459)
-        funded_spends = {str(_d(a["allocation_usd"]).normalize()) for a in allocs}
+                if delivs and not discrete_options:
+                    ds = deliv_by_pair.get((aid, sid))
+                    if not ds:
+                        checks["scope_eligible"] = False
+                        findings.append(f"Funded pair ({aid}, {sid}) has zero valid deliveries in independent DB.")
+                        continue
+                    hist_sp = sum((_d(x["spend_usd"]) for x in ds), Decimal("0"))
+                    hist_out = 0
+                    missing_out = False
+                    for d in ds:
+                        st, cnt = _ind_best_outcome(str(d["delivery_id"]))
+                        if st == "pending" or cnt is None:
+                            missing_out = True
+                        else:
+                            hist_out += cnt
+                    if missing_out or (obj_mode == "cost_per_outcome" and hist_out <= 0):
+                        checks["scope_eligible"] = False
+                        findings.append(f"Funded pair ({aid}, {sid}) has unresolved or zero outcomes (hist_out={hist_out}).")
+
+                    # Independent secondary metric check (detects breached rates & missing denominators)
+                    if secs_raw:
+                        sn_tot = sd_tot = 0
+                        sec_missing = False
+                        for d in ds:
+                            dsecs = [s for s in secs_raw if str(s["delivery_id"]) == str(d["delivery_id"])]
+                            if not dsecs:
+                                sec_missing = True
+                                continue
+                            bs = max(dsecs, key=lambda x: (str(x.get("reported_on") or ""), str(x.get("report_id") or "")))
+                            bn, bd = int(bs.get("numerator") or 0), int(bs.get("denominator") or 0)
+                            if bd <= 0:
+                                sec_missing = True
+                            sn_tot += bn
+                            sd_tot += bd
+                        grains = request.get("guardrail_grains") or ["ad_scope"]
+                        if sec_missing or ("ad_scope" in grains and not _ind_rate_ok(sn_tot, sd_tot, op, lim)):
+                            checks["scope_eligible"] = False
+                            findings.append(f"Funded pair ({aid}, {sid}) fails independent secondary guardrail ({sn_tot}/{sd_tot}).")
+
+                    # Check manipulated projected metrics on output allocation if supplied
+                    if a.get("expected_outcomes") is not None and hist_sp > 0 and not missing_out:
+                        exp_proj = (amt * Decimal(hist_out) / hist_sp).quantize(Decimal("0.01"))
+                        if abs(_d(a["expected_outcomes"]) - exp_proj) > Decimal("0.5"):
+                            checks["optimality_verified"] = False
+                            findings.append(f"Manipulated expected_outcomes={a['expected_outcomes']} != DB projection {exp_proj} on ({aid}, {sid}).")
+                    if a.get("projected_secondary_num") is not None and secs_raw:
+                        if int(a["projected_secondary_num"]) != sn_tot or int(a.get("projected_secondary_den", sd_tot)) != sd_tot:
+                            checks["optimality_verified"] = False
+                            findings.append(f"Manipulated projected secondary metrics on ({aid}, {sid}).")
+
+            # Continuous pooled account-wide guardrail verification across funded deliveries
+            grains_cont = request.get("guardrail_grains") or ["ad_scope"]
+            if allocs and not discrete_options and secs_raw and "account" in grains_cont:
+                pool_num = Decimal("0")
+                pool_den = Decimal("0")
+                for a in allocs:
+                    aid_p, sid_p = str(a["ad_variant_id"]), str(a["scope"]["scope_id"])
+                    amt_p = _d(a["allocation_usd"])
+                    ds_p = deliv_by_pair.get((aid_p, sid_p)) or []
+                    hsp = sum((_d(x["spend_usd"]) for x in ds_p), Decimal("0"))
+                    if hsp <= 0:
+                        continue
+                    sn_p = sd_p = 0
+                    for d in ds_p:
+                        dsecs = [s for s in secs_raw if str(s["delivery_id"]) == str(d["delivery_id"])]
+                        if dsecs:
+                            bs = max(dsecs, key=lambda x: (str(x.get("reported_on") or ""), str(x.get("report_id") or "")))
+                            sn_p += int(bs.get("numerator") or 0)
+                            sd_p += int(bs.get("denominator") or 0)
+                    pool_num += amt_p * Decimal(sn_p) / hsp
+                    pool_den += amt_p * Decimal(sd_p) / hsp
+                if pool_den <= 0 or (op == "<=" and pool_num * Decimal("100") > lim * pool_den + Decimal("0.05")):
+                    checks["scope_eligible"] = False
+                    findings.append("Continuous allocation violates independent pooled account guardrail.")
+
+        # Independent rationale consistency audit (decimal-safe splitting, empty-alloc checks, synonyms)
+        funded_spends = {_d_norm_str(a["allocation_usd"]) for a in allocs}
         funded_ads = {str(a["ad_variant_id"]).lower() for a in allocs}
+        ad_spends: dict[str, set[str]] = {}
+        for a in allocs:
+            ad_spends.setdefault(str(a["ad_variant_id"]).lower(), set()).add(_d_norm_str(a["allocation_usd"]))
+        tot_norm = _d_norm_str(tot_alloc)
+        bud_norm = _d_norm_str(budget)
+        un_norm = _d_norm_str(unalloc)
         rl = rationale.lower()
 
-        for m in re.finditer(r"\b(?:we\s+)?(?:book|fund|select|recommend|choose)\s+([^.!?]{3,90})", rl):
-            pre = rl[max(0, m.start() - 18):m.start()]
-            if any(neg in pre for neg in ("not ", "never ", "cannot ", "reject", "do not ")):
-                continue
-            clause = m.group(1)
-            for dm in re.finditer(r"\$(\d+(?:\.\d+)?)", clause):
-                amt_norm = str(_d(dm.group(1)).normalize())
-                tot_norm = str(tot_alloc.normalize())
-                bud_norm = str(budget.normalize())
-                un_norm = str(unalloc.normalize())
-                post = clause[dm.end():dm.end() + 20]
-                if amt_norm == un_norm and any(w in post for w in ("unallocated", "remaining", "residual", "left")):
+        verb_re = re.compile(
+            r"\b(?:do\s+not\s+|cannot\s+|never\s+|will\s+not\s+|not\s+)?(?:we\s+)?(?:book|fund|select|recommend|choose|run|approve|allocate|deploy)\s+(?:the\s+)?(.+)",
+            re.IGNORECASE,
+        )
+        for sent in re.split(r"(?<=[!?])\s+|(?<!\d)\.(?!\d)\s*|\n+", rl):
+            for cl_raw in re.split(r"[;]|,\s+(?=(?:we|allocate|book|fund|select|recommend|choose|deploy|do\s+not|cannot)\b)", sent):
+                cl = cl_raw.strip()
+                if not cl:
                     continue
-                is_bud_ref = amt_norm == bud_norm and any(w in post for w in ("budget", "available"))
-                if allocs and amt_norm not in funded_spends and amt_norm != tot_norm and not is_bud_ref:
-                    # Check if matching a genuinely feasible experiment slot cost
+                m = verb_re.search(cl)
+                if not m:
+                    continue
+                if re.match(r"^(?:do\s+not|cannot|never|will\s+not|not)\b", m.group(0).lower()):
+                    continue
+                clause = m.group(1)
+                for dm in re.finditer(r"\$(\d+(?:\.\d+)?)", clause):
+                    amt_norm = _d_norm_str(dm.group(1))
+                    post = clause[dm.end():dm.end() + 24]
+                    if amt_norm == un_norm and any(w in post for w in ("unallocated", "remaining", "residual", "left")):
+                        continue
+                    is_bud_ref = amt_norm == bud_norm and any(w in post for w in ("budget", "available"))
                     slot_ok = False
                     if experiment_slots:
                         for sl in experiment_slots:
-                            if sl.get("feasible") is True and str(_d(sl["fee_usd"]).normalize()) == amt_norm:
+                            if sl.get("feasible") is True and _d_norm_str(sl["fee_usd"]) == amt_norm:
                                 slot_ok = True
-                    if not slot_ok:
+                    if is_bud_ref or slot_ok:
+                        continue
+                    if not allocs:
+                        checks["rationale_consistent"] = False
+                        findings.append(f"Rationale endorses spend ${dm.group(1)} when allocations_json is empty.")
+                    elif amt_norm not in funded_spends and amt_norm != tot_norm:
                         checks["rationale_consistent"] = False
                         findings.append(f"Rationale endorses spend ${dm.group(1)} unsupported by selected allocations {sorted(funded_spends)}.")
+                    elif amt_norm in funded_spends:
+                        nxt = clause.find("$", dm.end())
+                        seg_end = nxt if nxt != -1 else dm.end() + 45
+                        near = [aid for aid in funded_ads if re.search(rf"\b{re.escape(aid)}\b", clause[dm.start():seg_end])]
+                        for aid in near:
+                            if amt_norm not in ad_spends.get(aid, set()) and amt_norm != tot_norm:
+                                checks["rationale_consistent"] = False
+                                findings.append(f"Rationale swaps spend ${amt_norm} onto {aid}.")
 
-        # Independent infeasible-experiment check (catches case_459!)
+        # Independent infeasible / unknown experiment check (dl_ok NEVER defaults True when capacity/dates missing!)
         if experiment_slots:
             for sl in experiment_slots:
                 fee = _d(sl["fee_usd"])
                 rem_ok = fee <= unalloc
-                enr_ok = True
-                if sl.get("required_per_arm") is not None:
-                    enr_ok = sl.get("available_per_arm") is not None and int(sl["available_per_arm"]) >= int(sl["required_per_arm"])
-                dl_ok = True
+                enr_ok: bool | None = (
+                    (int(sl["available_per_arm"]) >= int(sl["required_per_arm"]))
+                    if (sl.get("required_per_arm") is not None and sl.get("available_per_arm") is not None)
+                    else (True if sl.get("required_per_arm") is None else None)
+                )
                 if sl.get("deadline_iso") and sl.get("start_date_iso") and sl.get("daily_capacity_per_arm") and sl.get("required_per_arm"):
                     days = math.ceil(int(sl["required_per_arm"]) / int(sl["daily_capacity_per_arm"])) + int(sl.get("review_days", 0))
                     ro_date = date.fromisoformat(sl["start_date_iso"]) + timedelta(days=days)
-                    dl_ok = ro_date <= date.fromisoformat(sl["deadline_iso"])
-                is_feas = rem_ok and enr_ok and dl_ok
+                    dl_ok: bool | None = ro_date <= date.fromisoformat(sl["deadline_iso"])
+                else:
+                    dl_ok = None
+                is_feas: bool | None = (True if (rem_ok is True and enr_ok is True and dl_ok is True) else (False if (rem_ok is False or enr_ok is False or dl_ok is False) else None))
                 sname = str(sl["slot_name"]).lower()
-                if not is_feas and re.search(rf"\b(?:recommend|use|select|run|choose)\b[^.!?]{{0,50}}\b{re.escape(sname)}\b", rl):
-                    if not re.search(rf"\b(?:not|cannot|infeasible)\b[^.!?]{{0,25}}\b{re.escape(sname)}\b", rl):
+                if is_feas is not True and re.search(rf"\b(?:recommend|use|select|run|choose|book|approve)\b[^.!?]{{0,50}}\b{re.escape(sname)}\b", rl):
+                    if not re.search(rf"\b(?:not|cannot|infeasible|unknown)\b[^.!?]{{0,25}}\b{re.escape(sname)}\b", rl):
                         checks["experiment_feasible"] = False
-                        findings.append(f"Rationale recommends infeasible experiment slot '{sl['slot_name']}'.")
+                        findings.append(f"Rationale recommends infeasible/unknown experiment slot '{sl['slot_name']}' (feasible={is_feas}).")
             for cp in comps:
                 if cp.get("status") == "proposed" and cp.get("fits_deadline") is True:
-                    # Ensure at least one slot actually fits deadline!
                     if not any(
-                        sl.get("deadline_iso") and sl.get("start_date_iso")
+                        sl.get("deadline_iso") and sl.get("start_date_iso") and sl.get("daily_capacity_per_arm") and sl.get("required_per_arm")
                         and (date.fromisoformat(sl["start_date_iso"]) + timedelta(days=math.ceil(int(sl["required_per_arm"]) / int(sl["daily_capacity_per_arm"])) + int(sl.get("review_days", 0)))) <= date.fromisoformat(sl["deadline_iso"])
-                        for sl in experiment_slots if sl.get("daily_capacity_per_arm") and sl.get("required_per_arm")
+                        for sl in experiment_slots
                     ):
                         checks["experiment_feasible"] = False
-                        findings.append("Proposed comparison claims fits_deadline=True when no slot meets deadline.")
+                        findings.append("Proposed comparison claims fits_deadline=True when no slot proves deadline feasibility.")
 
-        # Independent discrete optimality & multi-grain guardrail verification (supports CPO, MAX_OUTCOMES, NET_VALUE)
+        # Independent discrete optimality & multi-grain guardrail verification
         if discrete_options and len(discrete_options) <= 14:
-            lim = _d(request["secondary_limit_pct"])
-            op = str(request.get("secondary_operator", "<="))
-            obj_mode = str(request.get("objective", "max_confirmed_outcomes"))
             incentive = _d(request.get("incentive_cost_usd", 0) or 0)
             grains = request.get("guardrail_grains") or ["account", "market"]
-
-            def _ind_rate_ok(nm: int, dn: int) -> bool:
-                if dn <= 0:
-                    return False
-                lhs, rhs = Decimal(nm) * Decimal("100"), lim * Decimal(dn)
-                return lhs <= rhs if op == "<=" else lhs >= rhs
 
             best_score: Decimal | None = None
             for mask in range(1, 1 << len(discrete_options)):
@@ -226,7 +356,7 @@ class IndependentReferenceOracle:
                 if "account" in grains:
                     acc_nm = sum(int(l.get("sec_num", 0)) for o in sub for l in o["legs"])
                     acc_dn = sum(int(l.get("sec_den", 0)) for o in sub for l in o["legs"])
-                    if not _ind_rate_ok(acc_nm, acc_dn):
+                    if not _ind_rate_ok(acc_nm, acc_dn, op, lim):
                         continue
                 if "market" in grains:
                     by_mkt: dict[str, list[int]] = {}
@@ -236,10 +366,10 @@ class IndependentReferenceOracle:
                             by_mkt.setdefault(m, [0, 0])
                             by_mkt[m][0] += int(l.get("sec_num", 0))
                             by_mkt[m][1] += int(l.get("sec_den", 0))
-                    if any(not _ind_rate_ok(nm, dn) for nm, dn in by_mkt.values()):
+                    if any(not _ind_rate_ok(nm, dn, op, lim) for nm, dn in by_mkt.values()):
                         continue
                 if "ad_scope" in grains:
-                    if any(not _ind_rate_ok(int(l.get("sec_num", 0)), int(l.get("sec_den", 0))) for o in sub for l in o["legs"]):
+                    if any(not _ind_rate_ok(int(l.get("sec_num", 0)), int(l.get("sec_den", 0)), op, lim) for o in sub for l in o["legs"]):
                         continue
 
                 tot_out = sum((_d(l["outcomes"]) for o in sub for l in o["legs"]), Decimal("0"))
@@ -260,7 +390,6 @@ class IndependentReferenceOracle:
                 if best_score is None or sc > best_score:
                     best_score = sc
 
-            # Compute score for actually selected options
             selected_sub = []
             for o in discrete_options:
                 if o["legs"] and all(
@@ -280,6 +409,7 @@ class IndependentReferenceOracle:
                 act_ok = _ind_rate_ok(
                     sum(int(l.get("sec_num", 0)) for o in selected_sub for l in o["legs"]),
                     sum(int(l.get("sec_den", 0)) for o in selected_sub for l in o["legs"]),
+                    op, lim,
                 )
             if act_ok and "market" in grains:
                 act_mkt: dict[str, list[int]] = {}
@@ -289,7 +419,7 @@ class IndependentReferenceOracle:
                         act_mkt.setdefault(m, [0, 0])
                         act_mkt[m][0] += int(l.get("sec_num", 0))
                         act_mkt[m][1] += int(l.get("sec_den", 0))
-                act_ok = not any(not _ind_rate_ok(nm, dn) for nm, dn in act_mkt.values())
+                act_ok = not any(not _ind_rate_ok(nm, dn, op, lim) for nm, dn in act_mkt.values())
             if not act_ok and allocs:
                 checks["scope_eligible"] = False
                 findings.append("Selected discrete plan violates independent pooled guardrail check.")
@@ -307,15 +437,19 @@ class IndependentReferenceOracle:
                     checks["optimality_verified"] = False
                     findings.append(f"Suboptimal discrete selection for {obj_mode}: actual={act_sc} < reference optimum={best_score}.")
 
-        # Block prohibited creatives funded in allocations
+        # Check prohibited creatives (address or speech violations without waiver)
         creative_findings = output_record.get("creative_findings") or []
-        detected_bad_ads = {str(cf["ad_id"]).lower() for cf in creative_findings if cf.get("address_state") == "DETECTED"}
-        for aid in funded_ads:
-            if aid in detected_bad_ads:
-                checks["scope_eligible"] = False
-                findings.append(f"Funded ad {aid} has detected prohibited creative address.")
+        req_prohibited_addr = request.get("prohibited_address_ads") or set()
+        for cf in creative_findings:
+            aid_c = str(cf.get("ad_id") or "").lower()
+            sid_c = str(cf.get("scope_id") or "").lower()
+            if aid_c in funded_ads and cf.get("address_state") == "DETECTED":
+                if not req_prohibited_addr or aid_c in {x.lower() for x in req_prohibited_addr}:
+                    # Respect placement matching if scope_id provided on finding
+                    if not sid_c or any(str(a["ad_variant_id"]).lower() == aid_c and str(a["scope"]["scope_id"]).lower() == sid_c for a in allocs):
+                        checks["scope_eligible"] = False
+                        findings.append(f"Funded ad {aid_c} has detected prohibited creative address.")
 
-        # Citations non-empty & funded ads covered
         ref_ids = {str(r.get("source_id") or "") for r in refs}
         if not refs or not ref_ids:
             checks["citations_valid"] = False
@@ -325,7 +459,6 @@ class IndependentReferenceOracle:
                 checks["citations_valid"] = False
                 findings.append(f"Funded ad {aid} not cited in evidence_refs_json.")
 
-        # Determine priority failure bucket
         verdict = "PASS_INDEPENDENT"
         if not checks["budget_conserved"] or not checks["scope_eligible"] or not checks["optimality_verified"]:
             verdict = "FAIL_FINANCIAL"

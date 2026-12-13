@@ -192,14 +192,25 @@ def solve_continuous_lp(
         obj_val += amt * (c.efficiency_per_dollar or Decimal("0"))
 
     if total_alloc > budget:
-        diff = total_alloc - budget
+        rem_diff = total_alloc - budget
         for idx in sorted(range(len(allocs)), key=lambda k: allocs[k]["allocation_usd"]):
-            cur = Decimal(str(allocs[idx]["allocation_usd"]))
-            if cur >= diff:
-                new_cur = cur - diff
-                allocs[idx]["allocation_usd"] = int(new_cur) if new_cur == new_cur.to_integral_value() else float(round_2(new_cur))
-                total_alloc = budget
+            if rem_diff <= Decimal("0.00"):
                 break
+            cur = Decimal(str(allocs[idx]["allocation_usd"]))
+            take = min(cur, rem_diff)
+            new_cur = cur - take
+            allocs[idx]["allocation_usd"] = int(new_cur) if new_cur == new_cur.to_integral_value() else float(round_2(new_cur))
+            rem_diff -= take
+        allocs = [a for a in allocs if Decimal(str(a["allocation_usd"])) > Decimal("0.00")]
+        total_alloc = sum((Decimal(str(a["allocation_usd"])) for a in allocs), Decimal("0"))
+        obj_val = sum(
+            (
+                Decimal(str(a["allocation_usd"]))
+                * (next(c.efficiency_per_dollar for c in eligible if c.ad_id == a["ad_variant_id"] and c.scope_id == a["scope"]["scope_id"]) or Decimal("0"))
+                for a in allocs
+            ),
+            Decimal("0"),
+        )
 
     alloc_map = {(a["ad_variant_id"], a["scope"]["scope_id"]): Decimal(str(a["allocation_usd"])) for a in allocs}
     exact_ok = total_alloc <= budget
@@ -425,47 +436,63 @@ def solve_discrete_milp(
                     if check_threshold_exact(int(l.get("sec_num", 0)), int(l.get("sec_den", 0)), g.operator, g.limit_pct) is not True:
                         ub_vars[idx] = 0.0
 
-    constraints = LinearConstraint(np.vstack(rows_a), np.array(lb_list), np.array(ub_list))
-    integrality = np.ones(n, dtype=int)
+    integrality = np.ones(n, dtype=float)
     bounds = Bounds(np.zeros(n), ub_vars)
-
+    # Apply no-good cuts if HiGHS numerical tolerance (~1e-7) admitted an option that fails exact Decimal check
     best_subset = []
-    if objective == Objective.COST_PER_OUTCOME:
-        lam = float(budget)
-        for _ in range(16):
-            c_milp = spends - lam * outcomes
-            r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
-            if not r.success or r.x is None:
-                break
-            sel = [active_options[i] for i in range(n) if r.x[i] > 0.5]
-            tot_o = sum(float(l["outcomes"]) for o in sel for l in o["legs"])
-            tot_s = sum(float(l["spend_usd"]) for o in sel for l in o["legs"])
-            if tot_o <= 0:
-                break
-            new_lam = tot_s / tot_o
-            best_subset = sel
-            if abs(new_lam - lam) < 1e-9 or abs(r.fun) < 1e-7:
-                break
-            lam = new_lam
-    else:
-        if objective == Objective.MAX_CONFIRMED_OUTCOMES:
-            c_milp = -outcomes
+    exact_score = Decimal("0")
+    exact_spend = Decimal("0")
+    for _cut_iter in range(8):
+        constraints = LinearConstraint(np.vstack(rows_a), np.array(lb_list), np.array(ub_list))
+        candidate_subset = []
+        if objective == Objective.COST_PER_OUTCOME:
+            lam = float(budget)
+            for _ in range(16):
+                c_milp = spends - lam * outcomes
+                r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
+                if not r.success or r.x is None:
+                    break
+                sel = [active_options[i] for i in range(n) if r.x[i] > 0.5]
+                tot_o = sum(float(l["outcomes"]) for o in sel for l in o["legs"])
+                tot_s = sum(float(l["spend_usd"]) for o in sel for l in o["legs"])
+                if tot_o <= 0:
+                    break
+                new_lam = tot_s / tot_o
+                candidate_subset = sel
+                if abs(new_lam - lam) < 1e-9 or abs(r.fun) < 1e-7:
+                    break
+                lam = new_lam
         else:
-            net_vals = np.array([
-                sum(
-                    float(l["outcomes"]) * (float(l.get("contribution_per_outcome_usd", 0.0)) - float(incentive_cost_usd))
-                    - float(l["spend_usd"])
-                    for l in o["legs"]
-                )
-                for o in active_options
-            ], dtype=float)
-            c_milp = -net_vals
-        r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
-        if r.success and r.x is not None:
-            best_subset = [active_options[i] for i in range(n) if r.x[i] > 0.5]
+            if objective == Objective.MAX_CONFIRMED_OUTCOMES:
+                c_milp = -outcomes
+            else:
+                net_vals = np.array([
+                    sum(
+                        float(l["outcomes"]) * (float(l.get("contribution_per_outcome_usd", 0.0)) - float(incentive_cost_usd))
+                        - float(l["spend_usd"])
+                        for l in o["legs"]
+                    )
+                    for o in active_options
+                ], dtype=float)
+                c_milp = -net_vals
+            r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
+            if r.success and r.x is not None:
+                candidate_subset = [active_options[i] for i in range(n) if r.x[i] > 0.5]
 
-    ok, exact_score, exact_spend = _subset_score_and_feasible(best_subset) if best_subset else (False, Decimal("0"), Decimal("0"))
-    if not ok:
+        if not candidate_subset:
+            break
+        ok, exact_score, exact_spend = _subset_score_and_feasible(candidate_subset)
+        if ok:
+            best_subset = candidate_subset
+            break
+        # Integer no-good cut excluding exact infeasible subset S: sum_{i in S} x_i - sum_{i not in S} x_i <= |S| - 1
+        sel_idx = {id_to_idx[o["option_id"]] for o in candidate_subset}
+        cut_row = np.array([1.0 if i in sel_idx else -1.0 for i in range(n)], dtype=float)
+        rows_a.append(cut_row)
+        lb_list.append(-np.inf)
+        ub_list.append(float(len(sel_idx) - 1))
+
+    if not best_subset:
         return SolverReport([], budget, Decimal("0"), "scipy_highs_milp", "INFEASIBLE", True, True, (time.perf_counter() - t0) * 1000.0, notes=tuple(notes))
     return _materialize_discrete_report(budget, best_subset, exact_score, exact_spend, "scipy_highs_milp", t0, notes=tuple(notes))
 

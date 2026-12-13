@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import csv
+import json
 import math
 import sqlite3
 import struct
@@ -206,8 +208,52 @@ def build_demo_dataset(out_dir: Path) -> None:
             ],
         )
 
-    with sqlite3.connect(out_dir / "ab_tests.sqlite") as c:
+    with contextlib.closing(sqlite3.connect(out_dir / "ab_tests.sqlite")) as c, c:
         c.execute("CREATE TABLE ab_tests (comparison_id TEXT PRIMARY KEY, case_id TEXT, arm_name TEXT, delivery_id TEXT, changed_element TEXT)")
+
+    # Normalized authoritative discrete packages, experiment contracts, and creative restrictions
+    for db in ("discrete_packages.sqlite", "experiment_contracts.sqlite", "creative_restrictions.sqlite"):
+        (out_dir / db).unlink(missing_ok=True)
+
+    with contextlib.closing(sqlite3.connect(out_dir / "discrete_packages.sqlite")) as c, c:
+        c.execute("CREATE TABLE package_options (option_id TEXT, case_id TEXT, contract_version INTEGER, mutually_exclusive_with_json TEXT, PRIMARY KEY (option_id, contract_version))")
+        c.execute("CREATE TABLE package_legs (option_id TEXT, contract_version INTEGER, leg_idx INTEGER, ad_id TEXT, scope_id TEXT, market TEXT, spend_usd REAL, outcomes REAL, contribution_per_outcome_usd REAL, sec_num INTEGER, sec_den INTEGER)")
+        c.executemany(
+            "INSERT INTO package_options VALUES (?,?,?,?)",
+            [
+                ("seattle_standalone", "demo_discrete_guardrail", 1, json.dumps(["bundle_sea_bos"])),
+                ("boston_standalone", "demo_discrete_guardrail", 1, json.dumps(["bundle_sea_bos"])),
+                ("bundle_sea_bos", "demo_discrete_guardrail", 1, json.dumps(["seattle_standalone", "boston_standalone"])),
+            ],
+        )
+        c.executemany(
+            "INSERT INTO package_legs VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("seattle_standalone", 1, 0, "ad_tv_1", "sc_d2_sea", "Seattle", 60.0, 12.0, 0.0, 3, 20),
+                ("boston_standalone", 1, 0, "ad_tv_2", "sc_d2_bos", "Boston", 60.0, 8.0, 0.0, 1, 20),
+                ("bundle_sea_bos", 1, 0, "ad_tv_1", "sc_d2_sea", "Seattle", 42.0, 10.0, 0.0, 1, 12),
+                ("bundle_sea_bos", 1, 1, "ad_tv_2", "sc_d2_bos", "Boston", 58.0, 7.0, 0.0, 1, 18),
+            ],
+        )
+
+    with contextlib.closing(sqlite3.connect(out_dir / "experiment_contracts.sqlite")) as c, c:
+        c.execute("CREATE TABLE experiment_slots (slot_name TEXT, case_id TEXT, contract_version INTEGER, arm_media_costs_json TEXT, one_time_setup_fee_usd REAL, required_per_arm INTEGER, available_per_arm INTEGER, daily_capacity_per_arm INTEGER, review_days INTEGER, start_date_iso TEXT, deadline_iso TEXT, PRIMARY KEY (slot_name, case_id, contract_version))")
+        c.executemany(
+            "INSERT INTO experiment_slots VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("Standard Slot", "demo_crop_and_infeasible_test", 1, json.dumps([14, 14]), 0.0, 24, 30, 12, 2, "2026-02-22", "2026-02-25"),
+                ("Accelerated Slot", "demo_crop_and_infeasible_test", 1, json.dumps([11, 11]), 0.0, 16, 13, 16, 1, "2026-02-22", "2026-02-25"),
+            ],
+        )
+
+    with contextlib.closing(sqlite3.connect(out_dir / "creative_restrictions.sqlite")) as c, c:
+        c.execute("CREATE TABLE creative_restrictions (restriction_id TEXT PRIMARY KEY, case_id TEXT, ad_id TEXT, scope_id TEXT, restriction_type TEXT, rule_mode TEXT, pattern_value TEXT, window_start_ms INTEGER, window_end_ms INTEGER, crop_top_pct REAL, effective_on TEXT, reported_on TEXT, superseded_by TEXT)")
+        c.executemany(
+            "INSERT INTO creative_restrictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                ("res_cn_addr", "demo_crop_and_infeasible_test", "ad_cn_1", "sc_d3_ny", "address", "PROHIBITED", None, None, None, 80.0, "2026-02-18", "2026-02-18", None),
+            ],
+        )
 
 
 if __name__ == "__main__":

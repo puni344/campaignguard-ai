@@ -212,6 +212,7 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
             ("hd2_safe", "hs2_safe", "ha2_safe", "2026-09-01", 100.0),
             ("hd2_high", "hs2_high", "ha2_high", "2026-09-01", 100.0),
             ("hd3_m", "hs3_a", "ha3_m", "2026-09-01", 100.0),
+            ("hd3_m2", "hs3_b", "ha3_m", "2026-09-01", 100.0),
             ("hd4_bad", "hs4_bad", "ha4_bad", "2026-09-01", 100.0),
             ("hd4_good", "hs4_good", "ha4_good", "2026-09-01", 100.0),
             ("hd5_low", "hs5_low", "ha5_low", "2026-09-01", 100.0),
@@ -232,6 +233,7 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
             ("ho2_safe", "hd2_safe", "outcome", "order", 10, "2026-09-05", "Signed reconciliation"),
             ("ho2_high", "hd2_high", "outcome", "order", 40, "2026-09-05", "Signed reconciliation"),
             ("ho3_m", "hd3_m", "outcome", "order", 20, "2026-09-05", "Signed reconciliation"),
+            ("ho3_m2", "hd3_m2", "outcome", "order", 20, "2026-09-05", "Signed reconciliation"),
             ("ho4_bad", "hd4_bad", "outcome", "order", 60, "2026-09-05", "Signed reconciliation"),
             ("ho4_good", "hd4_good", "outcome", "order", 20, "2026-09-05", "Signed reconciliation"),
             ("ho5_low", "hd5_low", "outcome", "order", 60, "2026-09-05", "Signed reconciliation"),
@@ -255,6 +257,7 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
             ("hsec2_safe", "hd2_safe", "refund_rate", 0, 50, "2026-09-05"),
             ("hsec2_high", "hd2_high", "refund_rate", 6, 50, "2026-09-05"),
             ("hsec3_m", "hd3_m", "refund_rate", 1, 50, "2026-09-05"),
+            ("hsec3_m2", "hd3_m2", "refund_rate", 1, 50, "2026-09-05"),
             ("hsec4_bad", "hd4_bad", "refund_rate", 1, 50, "2026-09-05"),
             ("hsec4_good", "hd4_good", "refund_rate", 1, 50, "2026-09-05"),
             ("hsec5_low", "hd5_low", "refund_rate", 1, 50, "2026-09-05"),
@@ -270,6 +273,15 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
         c.execute("CREATE TABLE ad_limits (limit_id TEXT PRIMARY KEY, case_id TEXT, scope_id TEXT, ad_id TEXT, max_spend_usd REAL, effective_on TEXT, reported_on TEXT, reason TEXT)")
     with contextlib.closing(sqlite3.connect(out_dir / "ab_tests.sqlite")) as c, c:
         c.execute("CREATE TABLE ab_tests (comparison_id TEXT PRIMARY KEY, case_id TEXT, arm_name TEXT, delivery_id TEXT, changed_element TEXT)")
+
+    with contextlib.closing(sqlite3.connect(out_dir / "creative_restrictions.sqlite")) as c, c:
+        c.execute("CREATE TABLE creative_restrictions (restriction_id TEXT PRIMARY KEY, case_id TEXT, ad_id TEXT, scope_id TEXT, restriction_type TEXT, rule_mode TEXT, pattern_value TEXT, window_start_ms INTEGER, window_end_ms INTEGER, crop_top_pct REAL, effective_on TEXT, reported_on TEXT, superseded_by TEXT)")
+        c.executemany("INSERT INTO creative_restrictions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            ("hr4_bad", "hold_h4_creative_blocked", "ha4_bad", None, "address", "PROHIBITED", None, None, None, None, "2026-09-01", "2026-09-01", None),
+            ("hr4_good", "hold_h4_creative_blocked", "ha4_good", None, "address", "PROHIBITED", None, None, None, None, "2026-09-01", "2026-09-01", None),
+            ("hr5_low", "hold_h5_unreadable_escalate", "ha5_low", None, "address", "PROHIBITED", None, None, None, None, "2026-09-01", "2026-09-01", None),
+            ("hr6_aud", "hold_h6_audio_excluded", "ha6_spk", None, "audio_any", "PROHIBITED", None, None, None, None, "2026-09-01", "2026-09-01", None),
+        ])
 
     # Extra structural scenario inputs (shared caps, discrete options N=16, test slots)
     extras: dict[str, dict[str, Any]] = {
@@ -307,7 +319,8 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
         "hold_h1_shared_cap": {"min_outcomes": 79.9, "forbidden_ads": set(), "expected_disposition": DecisionDisposition.VERIFIED_RECOMMENDATION.value},
         "hold_h2_pooled_account": {"required_ads": {"ha2_safe", "ha2_high"}, "forbidden_ads": set(), "min_outcomes": 34.0},
         "hold_h3_milp_16": {"expected_solver": "scipy_highs_milp", "forbidden_ads": set()},
-        "hold_h4_creative_blocked": {"forbidden_ads": {"ha4_bad"}, "required_ads": {"ha4_good"}},
+        # Under strict NOT_DETECTED != CONFIRMED_ABSENT, single-pass OCR without VLM keeps ha4_good in HUMAN_REVIEW_REQUIRED while ha4_bad gets $0!
+        "hold_h4_creative_blocked": {"forbidden_ads": {"ha4_bad"}, "required_ads": {"ha4_good"}, "expected_disposition": DecisionDisposition.HUMAN_REVIEW_REQUIRED.value},
         "hold_h5_unreadable_escalate": {"expected_disposition": DecisionDisposition.HUMAN_REVIEW_REQUIRED.value},
         "hold_h6_audio_excluded": {"forbidden_ads": {"ha6_spk"}, "required_ads": {"ha6_sil"}},
         "hold_h7_infeasible_slot": {"expect_slot_infeasible": True, "expected_unallocated": 20.0},
@@ -317,7 +330,7 @@ def build_locked_holdout_dataset(out_dir: Path) -> tuple[dict[str, dict[str, Any
 
 
 def run_locked_holdout_evaluation() -> dict[str, Any]:
-    """Run blind CampaignGuardOrchestrator on 8 holdout scenarios, then audit via IndependentReferenceOracle & mutations."""
+    """Run internally authored 8-scenario adversarial regression suite (NOT general blind validation)."""
     with tempfile.TemporaryDirectory() as td:
         hdir = Path(td) / "holdout"
         extras, gt = build_locked_holdout_dataset(hdir)
@@ -345,6 +358,7 @@ def run_locked_holdout_evaluation() -> dict[str, Any]:
                 shared_caps=sc_extras.get("shared_caps"),
                 discrete_options=sc_extras.get("discrete_options"),
                 experiment_slot_specs=sc_extras.get("experiment_slot_specs"),
+                allow_caller_contract_overrides=True,
             )
             expect = gt[req.request_id]
             funded_ads = {a.ad_id for a in cert.selected_allocations}
@@ -389,6 +403,7 @@ def run_locked_holdout_evaluation() -> dict[str, Any]:
                 "secondary_limit_pct": float(req.secondary_limit_pct),
                 "secondary_operator": req.secondary_operator,
                 "objective": req.objective.value,
+                "guardrail_grains": sorted({g.grain.value for g in cert.guardrail_checks}) or ["ad_scope"],
             }
             ores = oracle.audit_decision_output(
                 req_meta,
@@ -445,5 +460,6 @@ def run_locked_holdout_evaluation() -> dict[str, Any]:
             "mutations_detected": mutations_detected,
             "escaped_corruptions": mutations_tested - mutations_detected,
             "mutation_detection_rate": round(mutations_detected / max(1, mutations_tested), 4),
-            "mode": "BLIND_HOLDOUT_DETERMINISTIC_PLUS_RAPIDOCR",
+            "mode": "INTERNAL_ADVERSARIAL_REGRESSION_SUITE_RAPIDOCR",
+            "scope_note": "8 internally authored scenarios (insufficient for broad generalization); see separate independent blind suite.",
         }
