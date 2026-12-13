@@ -77,8 +77,13 @@ class ReadOnlySQLiteRepo:
             rows = conn.execute("SELECT * FROM case_scopes WHERE case_id = ? ORDER BY scope_id", (request_id,)).fetchall()
         return [dict(r) for r in rows]
 
-    def get_deliveries(self, request_id: str, as_of: str) -> list[dict[str, Any]]:
-        sids = [s["scope_id"] for s in self.get_scopes(request_id)]
+    def get_deliveries(
+        self,
+        request_id: str,
+        as_of: str,
+        scope_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        sids = scope_ids if scope_ids is not None else [s["scope_id"] for s in self.get_scopes(request_id)]
         if not sids:
             return []
         ph = ",".join("?" * len(sids))
@@ -89,8 +94,14 @@ class ReadOnlySQLiteRepo:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_ads(self, request_id: str, campaign_id: str, as_of: str) -> dict[str, dict[str, Any]]:
-        delivs = self.get_deliveries(request_id, as_of)
+    def get_ads(
+        self,
+        request_id: str,
+        campaign_id: str,
+        as_of: str,
+        deliveries: list[dict[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        delivs = deliveries if deliveries is not None else self.get_deliveries(request_id, as_of)
         d_aids = {d["ad_id"] for d in delivs}
         with self._connect_ro("ads.sqlite") as conn:
             rows = conn.execute("SELECT * FROM ads WHERE campaign_id = ? AND ad_source = 'campaign'", (campaign_id,)).fetchall()
@@ -109,8 +120,13 @@ class ReadOnlySQLiteRepo:
             out[d["ad_id"]] = d
         return out
 
-    def get_outcome_reports(self, request_id: str, as_of: str) -> list[dict[str, Any]]:
-        dids = [d["delivery_id"] for d in self.get_deliveries(request_id, as_of)]
+    def get_outcome_reports(
+        self,
+        request_id: str,
+        as_of: str,
+        delivery_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        dids = delivery_ids if delivery_ids is not None else [d["delivery_id"] for d in self.get_deliveries(request_id, as_of)]
         if not dids:
             return []
         ph = ",".join("?" * len(dids))
@@ -121,8 +137,13 @@ class ReadOnlySQLiteRepo:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_secondary_reports(self, request_id: str, as_of: str) -> list[dict[str, Any]]:
-        dids = [d["delivery_id"] for d in self.get_deliveries(request_id, as_of)]
+    def get_secondary_reports(
+        self,
+        request_id: str,
+        as_of: str,
+        delivery_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        dids = delivery_ids if delivery_ids is not None else [d["delivery_id"] for d in self.get_deliveries(request_id, as_of)]
         if not dids:
             return []
         ph = ",".join("?" * len(dids))
@@ -133,8 +154,14 @@ class ReadOnlySQLiteRepo:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_ad_limits(self, request_id: str, campaign_id: str, as_of: str) -> list[dict[str, Any]]:
-        sids = {s["scope_id"] for s in self.get_scopes(request_id)}
+    def get_ad_limits(
+        self,
+        request_id: str,
+        campaign_id: str,
+        as_of: str,
+        scope_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        sids = scope_ids if scope_ids is not None else {s["scope_id"] for s in self.get_scopes(request_id)}
         with self._connect_ro("ad_limits.sqlite") as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(ad_limits)").fetchall()}
             if "case_id" in cols:
@@ -149,8 +176,13 @@ class ReadOnlySQLiteRepo:
             ).fetchall()
         return [dict(r) for r in rows]
 
-    def get_ab_tests(self, request_id: str, as_of: str) -> list[dict[str, Any]]:
-        dids = {d["delivery_id"] for d in self.get_deliveries(request_id, as_of)}
+    def get_ab_tests(
+        self,
+        request_id: str,
+        as_of: str,
+        delivery_ids: set[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        dids = delivery_ids if delivery_ids is not None else {d["delivery_id"] for d in self.get_deliveries(request_id, as_of)}
         with self._connect_ro("ab_tests.sqlite") as conn:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(ab_tests)").fetchall()}
             if "case_id" in cols:

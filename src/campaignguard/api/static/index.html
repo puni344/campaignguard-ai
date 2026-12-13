@@ -38,6 +38,12 @@
       <div class="card">
         <h3>Human Review Escalation</h3>
         <input id="rev-id" placeholder="request_id" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
+        <input id="rev-digest" placeholder="certificate_digest" readonly style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#94a3b8;border:1px solid #334155;" />
+        <input id="rev-user" placeholder="reviewer id" value="ops_reviewer" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
+        <select id="rev-role" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;">
+          <option value="marketing_manager">marketing_manager</option>
+          <option value="compliance_lead">compliance_lead</option>
+        </select>
         <select id="rev-dec" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;">
           <option value="APPROVED">APPROVED</option>
           <option value="NEEDS_INFO">NEEDS_INFO</option>
@@ -77,10 +83,12 @@
         body: JSON.stringify({request_id: reqId, mode: 'SIMULATED_OFFLINE'})
       });
       const data = await res.json();
+      document.getElementById('rev-digest').value = data.certificate_digest;
       const c = data.certificate;
       const cls = data.disposition === 'VERIFIED_RECOMMENDATION' ? 'pill-ok' : (data.disposition === 'HUMAN_REVIEW_REQUIRED' ? 'pill-bad' : 'pill-warn');
       document.getElementById('result-panel').innerHTML = `
         <h3>${c.request_id} — <span class="${cls}">${data.disposition}</span></h3>
+        <p><strong>Mode:</strong> ${data.execution_mode} · <strong>Version:</strong> v${data.certificate_version} · <strong>Digest:</strong> <code>${data.certificate_digest.slice(0, 12)}</code></p>
         <p><strong>Solver:</strong> ${c.solver_name} (${c.solver_status}) · <strong>Allocated:</strong> $${c.budget_usd - c.unallocated_budget_usd} · <strong>Unallocated:</strong> $${c.unallocated_budget_usd}</p>
         <h4>Certificate-Grounded Rationale</h4>
         <pre>${data.rationale}</pre>
@@ -104,12 +112,17 @@
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           request_id: document.getElementById('rev-id').value,
+          certificate_digest: document.getElementById('rev-digest').value,
+          reviewer: document.getElementById('rev-user').value,
+          reviewer_role: document.getElementById('rev-role').value,
           decision: document.getElementById('rev-dec').value,
           notes: document.getElementById('rev-notes').value
         })
       });
       const d = await res.json();
-      document.getElementById('rev-status').innerText = `Recorded review #${d.total_reviews}: ${d.entry.decision}`;
+      document.getElementById('rev-status').innerText = res.ok
+        ? `Persisted review #${d.total_reviews} (${d.entry.auth_mode}): ${d.entry.decision}`
+        : `Rejected (${res.status}): ${d.detail}`;
     }
     loadRequests();
   </script>

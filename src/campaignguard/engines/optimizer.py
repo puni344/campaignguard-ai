@@ -49,14 +49,18 @@ def solve_continuous_lp(
     shared_caps: list[SharedCapSpec] | None = None,
     objective: Objective = Objective.COST_PER_OUTCOME,
     excluded_keys: set[tuple[str, str]] | None = None,
+    guardrails: list[GuardrailSpec] | None = None,
 ) -> SolverReport:
-    """Solve continuous divisible allocation via exact-feasible HiGHS LP (handles arbitrary overlapping shared caps)."""
+    """Solve continuous divisible allocation via HiGHS LP with pooled multi-grain guardrails and overlapping caps."""
     t0 = time.perf_counter()
     budget = parse_finite_decimal(budget_usd, "budget_usd")
     if budget < 0:
         raise ValueError(f"Negative budget_usd: {budget}")
     shared = shared_caps or []
     excluded = excluded_keys or set()
+    g_list = guardrails or [GuardrailSpec(GuardrailGrain.AD_SCOPE, "<=", Decimal("100"))]
+    enforce_ad_scope = any(g.grain == GuardrailGrain.AD_SCOPE for g in g_list) or not guardrails
+    has_pooled = any(g.grain in (GuardrailGrain.ACCOUNT, GuardrailGrain.MARKET) for g in (guardrails or []))
 
     eligible: list[CandidateEvaluation] = []
     notes: list[str] = []
@@ -64,7 +68,11 @@ def solve_continuous_lp(
         if (c.ad_id, c.scope_id) in excluded:
             notes.append(f"Excluded ({c.ad_id}, {c.scope_id})")
             continue
-        if not c.eligible_scope or c.primary_status != MeasurementStatus.CONFIRMED or c.meets_limit is not True:
+        if not c.eligible_scope or c.primary_status != MeasurementStatus.CONFIRMED:
+            continue
+        if enforce_ad_scope and c.meets_limit is not True:
+            continue
+        if has_pooled and (c.secondary_status != MeasurementStatus.CONFIRMED or c.sec_denominator <= 0 or c.spend_usd <= 0):
             continue
         if c.efficiency_per_dollar is None or c.efficiency_per_dollar <= 0:
             continue
@@ -85,20 +93,16 @@ def solve_continuous_lp(
             notes=tuple(notes),
         )
 
-    # Deterministic canonical order before LP solving
     eligible.sort(key=lambda c: (c.ad_id, c.scope_id))
     n = len(eligible)
-    # Maximize sum(eff_i * x_i) => minimize -eff_i * x_i
     c_vec = np.array([-float(c.efficiency_per_dollar) for c in eligible], dtype=float)
 
     a_rows: list[list[float]] = []
     b_ub: list[float] = []
 
-    # 1. Total budget constraint
     a_rows.append([1.0] * n)
     b_ub.append(float(budget))
 
-    # 2. Scope caps summed across ads in same scope
     scopes_seen = sorted({c.scope_id for c in eligible if c.scope_cap_usd is not None})
     for sid in scopes_seen:
         scap = next(c.scope_cap_usd for c in eligible if c.scope_id == sid and c.scope_cap_usd is not None)
@@ -106,7 +110,6 @@ def solve_continuous_lp(
         a_rows.append(row)
         b_ub.append(float(scap))
 
-    # 3. Shared caps across overlapping ad/scope sets
     for sc in shared:
         row = [
             1.0 if (c.ad_id in sc.ad_ids and (not sc.scope_ids or c.scope_id in sc.scope_ids)) else 0.0
@@ -116,7 +119,32 @@ def solve_continuous_lp(
             a_rows.append(row)
             b_ub.append(float(sc.max_spend_usd))
 
-    # 4. Individual variable bounds [0, ad_cap or scope_cap or budget]
+    # Pooled weighted ratio-of-sums constraints: sum((100*r_i - L*d_i) * x_i) <= 0
+    for g in g_list:
+        lim = float(g.limit_pct)
+        sign = 1.0 if g.operator == "<=" else -1.0
+        if g.grain == GuardrailGrain.ACCOUNT:
+            row = [
+                sign * ((100.0 * float(c.sec_numerator) - lim * float(c.sec_denominator)) / float(c.spend_usd))
+                if c.spend_usd > 0 else 0.0
+                for c in eligible
+            ]
+            if any(abs(v) > 1e-12 for v in row):
+                a_rows.append(row)
+                b_ub.append(0.0)
+        elif g.grain == GuardrailGrain.MARKET:
+            for mkt in sorted({c.market for c in eligible}):
+                row = [
+                    (
+                        sign * ((100.0 * float(c.sec_numerator) - lim * float(c.sec_denominator)) / float(c.spend_usd))
+                        if (c.market == mkt and c.spend_usd > 0) else 0.0
+                    )
+                    for c in eligible
+                ]
+                if any(abs(v) > 1e-12 for v in row):
+                    a_rows.append(row)
+                    b_ub.append(0.0)
+
     bounds = []
     for c in eligible:
         ub = budget
@@ -146,7 +174,6 @@ def solve_continuous_lp(
             notes=tuple(notes),
         )
 
-    # Exact Decimal quantization down to 2dp with exact cap verification
     alloc_decs = [Decimal(str(val)).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN) for val in res.x]
     alloc_decs = [max(Decimal("0"), a) for a in alloc_decs]
     allocs: list[dict[str, Any]] = []
@@ -164,10 +191,7 @@ def solve_continuous_lp(
         total_alloc += amt
         obj_val += amt * (c.efficiency_per_dollar or Decimal("0"))
 
-    # Exact Decimal post-check against budget, scope, ad, and shared caps (allow 0.01 rounding slack adjustment)
-    exact_ok = total_alloc <= budget + Decimal("0.01")
     if total_alloc > budget:
-        # Trim 0.01 excess from smallest marginal contributor cleanly if float rounding nudged sum
         diff = total_alloc - budget
         for idx in sorted(range(len(allocs)), key=lambda k: allocs[k]["allocation_usd"]):
             cur = Decimal(str(allocs[idx]["allocation_usd"]))
@@ -176,7 +200,32 @@ def solve_continuous_lp(
                 allocs[idx]["allocation_usd"] = int(new_cur) if new_cur == new_cur.to_integral_value() else float(round_2(new_cur))
                 total_alloc = budget
                 break
-        exact_ok = True
+
+    alloc_map = {(a["ad_variant_id"], a["scope"]["scope_id"]): Decimal(str(a["allocation_usd"])) for a in allocs}
+    exact_ok = total_alloc <= budget
+    for sc in shared:
+        sh_tot = sum(
+            sp for (aid, sid), sp in alloc_map.items()
+            if aid in sc.ad_ids and (not sc.scope_ids or sid in sc.scope_ids)
+        )
+        if sh_tot > sc.max_spend_usd + Decimal("0.01"):
+            exact_ok = False
+    for g in g_list:
+        if g.grain == GuardrailGrain.ACCOUNT and alloc_map:
+            num_d = sum((alloc_map.get((c.ad_id, c.scope_id), Decimal("0")) * Decimal(c.sec_numerator) / c.spend_usd for c in eligible if c.spend_usd > 0), Decimal("0"))
+            den_d = sum((alloc_map.get((c.ad_id, c.scope_id), Decimal("0")) * Decimal(c.sec_denominator) / c.spend_usd for c in eligible if c.spend_usd > 0), Decimal("0"))
+            if den_d > 0:
+                lhs, rhs = num_d * Decimal("100"), g.limit_pct * den_d
+                if (g.operator == "<=" and lhs > rhs + Decimal("0.01")) or (g.operator == ">=" and lhs + Decimal("0.01") < rhs):
+                    exact_ok = False
+        elif g.grain == GuardrailGrain.MARKET and alloc_map:
+            for mkt in {c.market for c in eligible}:
+                num_d = sum((alloc_map.get((c.ad_id, c.scope_id), Decimal("0")) * Decimal(c.sec_numerator) / c.spend_usd for c in eligible if c.market == mkt and c.spend_usd > 0), Decimal("0"))
+                den_d = sum((alloc_map.get((c.ad_id, c.scope_id), Decimal("0")) * Decimal(c.sec_denominator) / c.spend_usd for c in eligible if c.market == mkt and c.spend_usd > 0), Decimal("0"))
+                if den_d > 0:
+                    lhs, rhs = num_d * Decimal("100"), g.limit_pct * den_d
+                    if (g.operator == "<=" and lhs > rhs + Decimal("0.01")) or (g.operator == ">=" and lhs + Decimal("0.01") < rhs):
+                        exact_ok = False
 
     unalloc = budget - total_alloc
     return SolverReport(
@@ -200,15 +249,27 @@ def solve_discrete_milp(
     scope_caps: dict[str, Decimal] | None = None,
     ad_caps: dict[tuple[str, str], Decimal] | None = None,
     incentive_cost_usd: Decimal = Decimal("0"),
+    excluded_keys: set[tuple[str, str]] | None = None,
+    force_milp: bool = False,
 ) -> SolverReport:
-    """Solve indivisible discrete/bundle optimization using exact enumeration (n <= 14) or HiGHS MILP + Dinkelbach (n > 14)."""
+    """Solve indivisible discrete/bundle optimization via exact enumeration (n <= 14) or HiGHS MILP (n > 14 / force_milp)."""
     t0 = time.perf_counter()
     budget = parse_finite_decimal(budget_usd, "budget_usd")
     scaps = scope_caps or {}
     acaps = ad_caps or {}
-    n = len(options)
+    excl = excluded_keys or set()
+    active_options = [
+        o for o in options
+        if not any((str(l["ad_id"]), str(l["scope_id"])) in excl for l in o.get("legs", []))
+    ]
+    notes = [
+        f"Excluded discrete option {o['option_id']}"
+        for o in options
+        if any((str(l["ad_id"]), str(l["scope_id"])) in excl for l in o.get("legs", []))
+    ]
+    n = len(active_options)
     if n == 0:
-        return SolverReport([], budget, Decimal("0"), "discrete_empty", "NO_OPTIONS", True, True, 0.0)
+        return SolverReport([], budget, Decimal("0"), "discrete_empty", "NO_ELIGIBLE_OPTIONS", True, True, (time.perf_counter() - t0) * 1000.0, notes=tuple(notes))
 
     def _subset_score_and_feasible(subset: list[dict[str, Any]]) -> tuple[bool, Decimal, Decimal]:
         chosen_ids = {o["option_id"] for o in subset}
@@ -256,7 +317,7 @@ def solve_discrete_milp(
             else:
                 for l in legs:
                     nm, dn = int(l.get("sec_num", 0)), int(l.get("sec_den", 0))
-                    if dn > 0 and check_threshold_exact(nm, dn, g.operator, g.limit_pct) is not True:
+                    if check_threshold_exact(nm, dn, g.operator, g.limit_pct) is not True:
                         return False, Decimal("0"), Decimal("0")
 
         tot_out = sum((parse_finite_decimal(l["outcomes"], "outcomes") for l in legs), Decimal("0"))
@@ -272,44 +333,52 @@ def solve_discrete_milp(
             return False, Decimal("0"), Decimal("0")
         return True, -(tot_spend / tot_out), tot_spend
 
-    # Fast exact subset enumeration for tractable n <= 14; MILP for scalable n > 14!
-    if n <= 14:
+    if n <= 14 and not force_milp:
         best_subset: list[dict[str, Any]] = []
         best_score: Decimal | None = None
         best_spend = Decimal("0")
         for mask in range(1, 1 << n):
-            sub = [options[i] for i in range(n) if (mask >> i) & 1]
+            sub = [active_options[i] for i in range(n) if (mask >> i) & 1]
             ok, sc, sp = _subset_score_and_feasible(sub)
             if not ok:
                 continue
             if best_score is None or sc > best_score or (sc == best_score and sp < best_spend):
                 best_score, best_subset, best_spend = sc, sub, sp
         return _materialize_discrete_report(
-            budget, best_subset, best_score or Decimal("0"), best_spend, "exact_subset_enumeration", t0
+            budget, best_subset, best_score or Decimal("0"), best_spend, "exact_subset_enumeration", t0, notes=tuple(notes)
         )
 
-    # Scalable HiGHS MILP (works cleanly for N = 15..500+)
-    spends = np.array([sum(float(l["spend_usd"]) for l in o["legs"]) for o in options], dtype=float)
-    outcomes = np.array([sum(float(l["outcomes"]) for l in o["legs"]) for o in options], dtype=float)
+    spends = np.array([sum(float(l["spend_usd"]) for l in o["legs"]) for o in active_options], dtype=float)
+    outcomes = np.array([sum(float(l["outcomes"]) for l in o["legs"]) for o in active_options], dtype=float)
 
     rows_a: list[np.ndarray] = []
     lb_list: list[float] = []
     ub_list: list[float] = []
 
-    # Require non-empty selection (>= 1 option)
     rows_a.append(np.ones(n, dtype=float))
     lb_list.append(1.0)
     ub_list.append(float(n))
 
-    # Budget cap
     rows_a.append(spends.copy())
     lb_list.append(-np.inf)
     ub_list.append(float(budget))
 
-    # Mutual exclusivity pairs
-    id_to_idx = {o["option_id"]: i for i, o in enumerate(options)}
+    for sid, cap in scaps.items():
+        row = np.array([sum(float(l["spend_usd"]) for l in o["legs"] if str(l["scope_id"]) == sid) for o in active_options], dtype=float)
+        if np.any(row):
+            rows_a.append(row)
+            lb_list.append(-np.inf)
+            ub_list.append(float(cap))
+    for (aid, sid), cap in acaps.items():
+        row = np.array([sum(float(l["spend_usd"]) for l in o["legs"] if str(l["ad_id"]) == aid and str(l["scope_id"]) == sid) for o in active_options], dtype=float)
+        if np.any(row):
+            rows_a.append(row)
+            lb_list.append(-np.inf)
+            ub_list.append(float(cap))
+
+    id_to_idx = {o["option_id"]: i for i, o in enumerate(active_options)}
     seen_pairs: set[tuple[int, int]] = set()
-    for i, o in enumerate(options):
+    for i, o in enumerate(active_options):
         for mx in o.get("mutually_exclusive_with", []):
             j = id_to_idx.get(mx)
             if j is not None and j != i:
@@ -323,20 +392,20 @@ def solve_discrete_milp(
                     lb_list.append(-np.inf)
                     ub_list.append(1.0)
 
-    # Exact linearised multi-grain guardrails
+    ub_vars = np.ones(n, dtype=float)
     for g in guardrails:
         lim = float(g.limit_pct)
         sign = 1.0 if g.operator == "<=" else -1.0
         if g.grain == GuardrailGrain.ACCOUNT:
             row = np.array([
                 sign * (100.0 * sum(int(l.get("sec_num", 0)) for l in o["legs"]) - lim * sum(int(l.get("sec_den", 0)) for l in o["legs"]))
-                for o in options
+                for o in active_options
             ], dtype=float)
             rows_a.append(row)
             lb_list.append(-np.inf)
             ub_list.append(0.0)
         elif g.grain == GuardrailGrain.MARKET:
-            mkts = sorted({str(l.get("region") or l["scope_id"]) for o in options for l in o["legs"]})
+            mkts = sorted({str(l.get("region") or l["scope_id"]) for o in active_options for l in o["legs"]})
             for mkt in mkts:
                 row = np.array([
                     sign * sum(
@@ -344,27 +413,31 @@ def solve_discrete_milp(
                         for l in o["legs"]
                         if str(l.get("region") or l["scope_id"]) == mkt
                     )
-                    for o in options
+                    for o in active_options
                 ], dtype=float)
                 if np.any(row):
                     rows_a.append(row)
                     lb_list.append(-np.inf)
                     ub_list.append(0.0)
+        else:
+            for idx, o in enumerate(active_options):
+                for l in o["legs"]:
+                    if check_threshold_exact(int(l.get("sec_num", 0)), int(l.get("sec_den", 0)), g.operator, g.limit_pct) is not True:
+                        ub_vars[idx] = 0.0
 
     constraints = LinearConstraint(np.vstack(rows_a), np.array(lb_list), np.array(ub_list))
     integrality = np.ones(n, dtype=int)
-    bounds = Bounds(np.zeros(n), np.ones(n))
+    bounds = Bounds(np.zeros(n), ub_vars)
 
     best_subset = []
     if objective == Objective.COST_PER_OUTCOME:
-        # Exact Dinkelbach parametric MILP for minimizing sum(spend)/sum(outcomes)
         lam = float(budget)
-        for _ in range(12):
+        for _ in range(16):
             c_milp = spends - lam * outcomes
             r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
             if not r.success or r.x is None:
                 break
-            sel = [options[i] for i in range(n) if r.x[i] > 0.5]
+            sel = [active_options[i] for i in range(n) if r.x[i] > 0.5]
             tot_o = sum(float(l["outcomes"]) for o in sel for l in o["legs"])
             tot_s = sum(float(l["spend_usd"]) for o in sel for l in o["legs"])
             if tot_o <= 0:
@@ -384,17 +457,17 @@ def solve_discrete_milp(
                     - float(l["spend_usd"])
                     for l in o["legs"]
                 )
-                for o in options
+                for o in active_options
             ], dtype=float)
             c_milp = -net_vals
         r = milp(c=c_milp, integrality=integrality, bounds=bounds, constraints=constraints)
         if r.success and r.x is not None:
-            best_subset = [options[i] for i in range(n) if r.x[i] > 0.5]
+            best_subset = [active_options[i] for i in range(n) if r.x[i] > 0.5]
 
     ok, exact_score, exact_spend = _subset_score_and_feasible(best_subset) if best_subset else (False, Decimal("0"), Decimal("0"))
     if not ok:
-        return SolverReport([], budget, Decimal("0"), "scipy_highs_milp", "INFEASIBLE", True, True, (time.perf_counter() - t0) * 1000.0)
-    return _materialize_discrete_report(budget, best_subset, exact_score, exact_spend, "scipy_highs_milp", t0)
+        return SolverReport([], budget, Decimal("0"), "scipy_highs_milp", "INFEASIBLE", True, True, (time.perf_counter() - t0) * 1000.0, notes=tuple(notes))
+    return _materialize_discrete_report(budget, best_subset, exact_score, exact_spend, "scipy_highs_milp", t0, notes=tuple(notes))
 
 
 def _materialize_discrete_report(
@@ -404,9 +477,10 @@ def _materialize_discrete_report(
     total_spend: Decimal,
     solver_name: str,
     t0: float,
+    notes: tuple[str, ...] = (),
 ) -> SolverReport:
     if not subset:
-        return SolverReport([], budget, Decimal("0"), solver_name, "INFEASIBLE", True, True, (time.perf_counter() - t0) * 1000.0)
+        return SolverReport([], budget, Decimal("0"), solver_name, "INFEASIBLE", True, True, (time.perf_counter() - t0) * 1000.0, notes=notes)
     merged: dict[tuple[str, str], Decimal] = {}
     for o in subset:
         for l in o["legs"]:
@@ -426,4 +500,5 @@ def _materialize_discrete_report(
         exact_decimal_verified=True,
         runtime_ms=(time.perf_counter() - t0) * 1000.0,
         selected_option_ids=tuple(str(o["option_id"]) for o in subset),
+        notes=notes,
     )
