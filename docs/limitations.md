@@ -1,0 +1,7 @@
+# Known Limitations & Honest Engineering Boundaries
+
+1. **Multimodal Live VLM Recall:** Visual precision/recall/FNR metrics in this repository are measured on a synthetic Pillow-generated annotated benchmark (`N=30`). Real-world camera photography, skewed perspective billboards, stylized brand typography, and compressed social-video motion text recall against a live VLM remains **NOT MEASURED** at scale under `$0.00` offline budget constraints.
+2. **Continuous Linear Objective Assumption:** HiGHS LP assumes constant marginal efficiency ($e_i$) within verified spend caps; concave diminishing-return response curves would require piecewise-linear or convex NLP extensions.
+3. **5,000-Case Live Provider Throughput:** The `5,000`-request benchmark measures **offline deterministic end-to-end orchestration and HiGHS solving** (`SIMULATED_OFFLINE`). Live provider latency and cost over `5,000` calls depend strictly on API tier RPM/TPM limits (e.g., Gemini Free Tier `500 RPD` cannot run `5,000` live calls in one day without paid billing).
+4. **Natural-Language Extraction Scope:** `ExtractedRequirementSpec` improves unseen paraphrase robustness over dataset-specific nouns, yet adversarial unseen legal/contractual phrasings should use schema-constrained live LLM extraction with `ambiguity_flags` escalation.
+5. **User Validation Status:** Performance marketer pilot usability testing (`docs/pilot-protocol.md`) is prepared and marked **PENDING**.
