@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CampaignGuard AI — Decision Review Workbench</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; background: #0b1120; color: #e2e8f0; }
+    header { background: #111c33; padding: 16px 24px; border-bottom: 1px solid #1e293b; display: flex; justify-content: space-between; align-items: center; }
+    .badge { padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; color: #38bdf8; }
+    .container { max-width: 1120px; margin: 24px auto; padding: 0 20px; display: grid; grid-template-columns: 320px 1fr; gap: 20px; }
+    .card { background: #111c33; border: 1px solid #1e293b; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    button { background: #2563eb; color: white; border: none; border-radius: 6px; padding: 8px 14px; cursor: pointer; font-weight: 600; }
+    button:hover { background: #1d4ed8; }
+    .req-item { padding: 10px; border: 1px solid #1e293b; border-radius: 8px; margin-bottom: 10px; cursor: pointer; }
+    .req-item:hover { border-color: #38bdf8; }
+    pre { white-space: pre-wrap; background: #0f172a; padding: 12px; border-radius: 6px; font-size: 13px; overflow-x: auto; }
+    .pill-ok { color: #4ade80; font-weight: 700; }
+    .pill-warn { color: #facc15; font-weight: 700; }
+    .pill-bad { color: #f87171; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border-bottom: 1px solid #1e293b; padding: 8px; text-align: left; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>CampaignGuard AI</strong> · Evidence-Grounded Marketing Decision Support
+    </div>
+    <span class="badge">MODE: SIMULATED OFFLINE DEMO (ZERO AUTONOMOUS SPEND)</span>
+  </header>
+  <div class="container">
+    <div>
+      <div class="card">
+        <h3>Synthetic Campaign Requests</h3>
+        <div id="requests">Loading demo requests...</div>
+      </div>
+      <div class="card">
+        <h3>Human Review Escalation</h3>
+        <input id="rev-id" placeholder="request_id" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
+        <select id="rev-dec" style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;">
+          <option value="APPROVED">APPROVED</option>
+          <option value="NEEDS_INFO">NEEDS_INFO</option>
+          <option value="REJECTED">REJECTED</option>
+        </select>
+        <input id="rev-notes" placeholder="Reviewer notes..." style="width:100%;padding:6px;margin-bottom:8px;background:#0f172a;color:#fff;border:1px solid #334155;" />
+        <button onclick="submitReview()">Record Human Decision</button>
+        <div id="rev-status" style="margin-top:8px;font-size:12px;"></div>
+      </div>
+    </div>
+    <div>
+      <div class="card" id="result-panel">
+        <h3>Decision Certificate Inspector</h3>
+        <p>Select a synthetic request on the left to inspect allocations, multi-grain guardrails, exclusion verification, experiment slot feasibility, and evidence entailment.</p>
+      </div>
+    </div>
+  </div>
+  <script>
+    async function loadRequests() {
+      const res = await fetch('/api/demo/requests');
+      const data = await res.json();
+      const el = document.getElementById('requests');
+      el.innerHTML = '';
+      for (const r of data.requests) {
+        const div = document.createElement('div');
+        div.className = 'req-item';
+        div.innerHTML = `<strong>${r.request_id}</strong><br/><small>${r.objective} · $${r.budget_usd} · ${r.secondary_rule}</small><br/><small>${r.question}</small>`;
+        div.onclick = () => analyze(r.request_id);
+        el.appendChild(div);
+      }
+    }
+    async function analyze(reqId) {
+      document.getElementById('rev-id').value = reqId;
+      const res = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({request_id: reqId, mode: 'SIMULATED_OFFLINE'})
+      });
+      const data = await res.json();
+      const c = data.certificate;
+      const cls = data.disposition === 'VERIFIED_RECOMMENDATION' ? 'pill-ok' : (data.disposition === 'HUMAN_REVIEW_REQUIRED' ? 'pill-bad' : 'pill-warn');
+      document.getElementById('result-panel').innerHTML = `
+        <h3>${c.request_id} — <span class="${cls}">${data.disposition}</span></h3>
+        <p><strong>Solver:</strong> ${c.solver_name} (${c.solver_status}) · <strong>Allocated:</strong> $${c.budget_usd - c.unallocated_budget_usd} · <strong>Unallocated:</strong> $${c.unallocated_budget_usd}</p>
+        <h4>Certificate-Grounded Rationale</h4>
+        <pre>${data.rationale}</pre>
+        <h4>Selected Allocations</h4>
+        <table><tr><th>Ad</th><th>Scope</th><th>Market</th><th>USD</th><th>Status</th></tr>
+          ${c.selected_allocations.map(a => `<tr><td>${a.ad_id}</td><td>${a.scope_id}</td><td>${a.market}</td><td>$${a.allocation_usd}</td><td>${a.primary_status}</td></tr>`).join('')}
+        </table>
+        <h4>Guardrail Checks</h4>
+        <table><tr><th>Grain</th><th>Target</th><th>Rate</th><th>Limit</th><th>Passes</th></tr>
+          ${c.guardrail_checks.map(g => `<tr><td>${g.grain}</td><td>${g.target_label}</td><td>${g.numerator}/${g.denominator} (${g.rate_pct}%)</td><td>${g.operator} ${g.limit_pct}%</td><td>${g.passes}</td></tr>`).join('')}
+        </table>
+        <h4>Experiment Slot Feasibility</h4>
+        <pre>${JSON.stringify(c.experiment_slots, null, 2)}</pre>
+        <h4>Claim Verification & Uncertainty</h4>
+        <pre>${JSON.stringify({verifications: c.claim_verifications, review_triggers: c.review_triggers, creative_findings: c.creative_findings}, null, 2)}</pre>
+      `;
+    }
+    async function submitReview() {
+      const res = await fetch('/api/review', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          request_id: document.getElementById('rev-id').value,
+          decision: document.getElementById('rev-dec').value,
+          notes: document.getElementById('rev-notes').value
+        })
+      });
+      const d = await res.json();
+      document.getElementById('rev-status').innerText = `Recorded review #${d.total_reviews}: ${d.entry.decision}`;
+    }
+    loadRequests();
+  </script>
+</body>
+</html>

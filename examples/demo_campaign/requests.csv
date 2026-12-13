@@ -1,0 +1,4 @@
+case_id,campaign_id,question,as_of,decision_deadline,budget_usd,objective,success_event,outcome_value_usd,incentive_cost_usd,secondary_metric,secondary_operator,secondary_limit_pct
+demo_authority_conflict,camp_demo_01,Reconcile the signed 7-day report against the newer dashboard export and allocate $150 optimally.,2026-06-15,2026-06-18,150,cost_per_outcome,qualified_demo,,,no_show_rate,<=,15.0
+demo_discrete_guardrail,camp_demo_02,Choose among fixed non-proratable packages with $120 budget and also a 12% cap in every funded market.,2026-06-15,2026-06-18,120,max_confirmed_outcomes,confirmed_order,,,refund_rate,<=,12.0
+demo_crop_and_infeasible_test,camp_demo_03,Check creative using top 80% crop. Allocate $140 rollout and evaluate test slots before 2026-02-25.,2026-02-22,2026-02-25,140,cost_per_outcome,pickup_order,,,cancel_rate,<=,10.0

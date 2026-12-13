@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Caches & tool state
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.hypothesis/
+.media_cache*/
+_eval_cache/
+
+# Restricted / local data & runtime artifacts
+*.sqlite
+*.db
+!examples/demo_campaign/*.sqlite
+runtime/
+logs/
+*.log
+temp/
+tmp/
