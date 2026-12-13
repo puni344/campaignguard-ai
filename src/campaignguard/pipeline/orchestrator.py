@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ from ..domain.types import (
     GuardrailGrain,
     MeasurementStatus,
     Objective,
+    parse_finite_decimal,
 )
 from ..engines.exclusions import ExclusionState, audit_candidate_exclusion, evaluate_exclusion_counterfactual
 from ..engines.feasibility import assess_experiment_slot
@@ -33,15 +36,80 @@ from ..multimodal.verifier import MultimodalVerifier, ObservationState
 from ..security.guards import detect_prompt_injection
 from ..storage.report_authority import resolve_ad_limits, resolve_outcome_for_delivery
 from ..storage.sqlite_repo import ReadOnlySQLiteRepo
+from .llm_adapter import INTERPRETATION_RESPONSE_SCHEMA, ModelAdapter, ModelUsageRecord, ProviderError
+
+
+def validate_untrusted_caller_specs(
+    req: AnalysisRequest,
+    discrete_options: list[dict[str, Any]] | None,
+    experiment_slot_specs: list[dict[str, Any]] | None,
+    ads: dict[str, dict[str, Any]],
+    scopes: dict[str, dict[str, Any]],
+    candidates: list[CandidateEvaluation],
+    ad_caps: dict[tuple[str, str], Decimal],
+) -> None:
+    """Reject forged caller-supplied discrete options or experiment slots before optimization."""
+    cand_map = {(c.ad_id, c.scope_id): c for c in candidates}
+    for opt in discrete_options or []:
+        if not isinstance(opt, dict) or not opt.get("option_id") or not opt.get("legs"):
+            raise ValueError(f"Malformed discrete option payload: {opt!r}")
+        for leg in opt["legs"]:
+            aid = str(leg.get("ad_id") or "")
+            sid = str(leg.get("scope_id") or "")
+            if aid not in ads:
+                raise ValueError(f"Untrusted discrete leg references unknown ad_id {aid!r} for campaign {req.campaign_id!r}.")
+            if sid not in scopes:
+                raise ValueError(f"Untrusted discrete leg references unknown scope_id {sid!r} for request {req.request_id!r}.")
+            if int(scopes[sid].get("eligible", 0)) != 1:
+                raise ValueError(f"Untrusted discrete leg attempts to fund ineligible scope_id {sid!r}.")
+            sp = parse_finite_decimal(leg["spend_usd"], "leg.spend_usd")
+            outs = parse_finite_decimal(leg["outcomes"], "leg.outcomes")
+            sn = int(leg.get("sec_num", 0))
+            sd = int(leg.get("sec_den", 0))
+            if sp <= 0 or outs < 0 or sn < 0 or sd < 0 or (sd > 0 and sn > sd):
+                raise ValueError(f"Invalid economic/secondary leg figures on ({aid}, {sid}).")
+            scap = scopes[sid].get("max_spend_usd")
+            if scap is not None and sp > parse_finite_decimal(scap, "scope.max_spend_usd"):
+                raise ValueError(f"Discrete leg spend ${sp} exceeds authoritative scope cap ${scap} on {sid!r}.")
+            if (aid, sid) in ad_caps and sp > ad_caps[(aid, sid)]:
+                raise ValueError(f"Discrete leg spend ${sp} exceeds authoritative ad limit ${ad_caps[(aid, sid)]} on ({aid}, {sid}).")
+            hist = cand_map.get((aid, sid))
+            if hist and hist.efficiency_per_dollar is not None and hist.efficiency_per_dollar > 0 and sp > 0:
+                leg_eff = outs / sp
+                if leg_eff > hist.efficiency_per_dollar * Decimal("5"):
+                    raise ValueError(
+                        f"Forged discrete leg efficiency ({leg_eff:.4f} outcomes/$) on ({aid}, {sid}) "
+                        f"exceeds authoritative baseline ({hist.efficiency_per_dollar:.4f}) by >5x."
+                    )
+
+    for sl in experiment_slot_specs or []:
+        if not isinstance(sl, dict) or not sl.get("slot_name"):
+            raise ValueError(f"Malformed experiment slot spec: {sl!r}")
+        costs = sl.get("arm_media_costs_usd", [sl.get("fee_usd", 0)])
+        if not costs or any(parse_finite_decimal(x, "arm_media_cost") < 0 for x in costs):
+            raise ValueError(f"Invalid negative/empty arm_media_costs_usd in slot {sl.get('slot_name')!r}.")
+        parse_finite_decimal(sl.get("one_time_setup_fee_usd", 0), "one_time_setup_fee_usd")
+        if sl.get("daily_capacity_per_arm") is not None and int(sl["daily_capacity_per_arm"]) < 0:
+            raise ValueError("Negative daily_capacity_per_arm rejected.")
+        if sl.get("review_days") is not None and int(sl["review_days"]) < 0:
+            raise ValueError("Negative review_days rejected.")
+        if sl.get("available_per_arm") is not None and int(sl["available_per_arm"]) < 0:
+            raise ValueError("Negative available_per_arm rejected.")
 
 
 class CampaignGuardOrchestrator:
     """Builds verified DecisionCertificates directly from SQLite/brief/media evidence with isolation."""
 
-    def __init__(self, data_dir: Path, multimodal_verifier: MultimodalVerifier | None = None) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        multimodal_verifier: MultimodalVerifier | None = None,
+        model_adapter: ModelAdapter | None = None,
+    ) -> None:
         self.data_dir = Path(data_dir).resolve()
         self.repo = ReadOnlySQLiteRepo(self.data_dir)
         self.media_verifier = multimodal_verifier or MultimodalVerifier(self.data_dir)
+        self.model_adapter = model_adapter
 
     def analyze_request(
         self,
@@ -52,17 +120,22 @@ class CampaignGuardOrchestrator:
         shared_caps: list[SharedCapSpec] | None = None,
         exclusion_overrides: dict[tuple[str, str], dict[str, Any]] | None = None,
         custom_rationale: str | None = None,
+        model_adapter: ModelAdapter | None = None,
+        requested_mode: str = "SIMULATED_OFFLINE",
+        verify_untrusted_inputs: bool = True,
     ) -> tuple[DecisionCertificate, str]:
         """Execute end-to-end retrieval, authority resolution, exclusions, LP/MILP optimization, feasibility, and escalation."""
         brief = self.repo.get_campaign_brief(req.campaign_id)
         scopes = {s["scope_id"]: s for s in self.repo.get_scopes(req.request_id)}
-        delivs = self.repo.get_deliveries(req.request_id, req.as_of)
-        ads = self.repo.get_ads(req.request_id, req.campaign_id, req.as_of)
-        out_reports = self.repo.get_outcome_reports(req.request_id, req.as_of)
-        sec_reports = self.repo.get_secondary_reports(req.request_id, req.as_of)
-        raw_lims = self.repo.get_ad_limits(req.request_id, req.campaign_id, req.as_of)
+        sids = list(scopes.keys())
+        delivs = self.repo.get_deliveries(req.request_id, req.as_of, scope_ids=sids)
+        dids = [d["delivery_id"] for d in delivs]
+        ads = self.repo.get_ads(req.request_id, req.campaign_id, req.as_of, deliveries=delivs)
+        out_reports = self.repo.get_outcome_reports(req.request_id, req.as_of, delivery_ids=dids)
+        sec_reports = self.repo.get_secondary_reports(req.request_id, req.as_of, delivery_ids=dids)
+        raw_lims = self.repo.get_ad_limits(req.request_id, req.campaign_id, req.as_of, scope_ids=set(sids))
         active_lims, superseded_lim_ids = resolve_ad_limits(raw_lims, req.as_of)
-        ab_rows = self.repo.get_ab_tests(req.request_id, req.as_of)
+        ab_rows = self.repo.get_ab_tests(req.request_id, req.as_of, delivery_ids=set(dids))
 
         inj_flags = detect_prompt_injection(req.question) + detect_prompt_injection(brief)
         for ad in ads.values():
@@ -207,10 +280,93 @@ class CampaignGuardOrchestrator:
             )
             candidates.append(cand)
 
+        if verify_untrusted_inputs:
+            validate_untrusted_caller_specs(
+                req=req,
+                discrete_options=discrete_options,
+                experiment_slot_specs=experiment_slot_specs,
+                ads=ads,
+                scopes=scopes,
+                candidates=candidates,
+                ad_caps=ad_caps,
+            )
+
+        # Invoke ModelAdapter genuinely when configured (or fail if LIVE_GEMINI requested without adapter/key)
+        active_adapter = model_adapter or self.model_adapter
+        if requested_mode == "LIVE_GEMINI" and (active_adapter is None or active_adapter.mode != "live_gemini"):
+            raise ProviderError("LIVE_GEMINI execution requested without a live-configured ModelAdapter.", retryable=False)
+
+        model_payload: dict[str, Any] = {}
+        usage_rec: ModelUsageRecord | None = None
+        if active_adapter is not None:
+            model_prompt = json.dumps(
+                {
+                    "request_id": req.request_id,
+                    "campaign_id": req.campaign_id,
+                    "objective": req.objective.value,
+                    "budget_usd": str(req.budget_usd),
+                    "question": req.question,
+                    "secondary_rule": f"{req.secondary_metric} {req.secondary_operator} {req.secondary_limit_pct}%",
+                    "candidate_ads": sorted({c.ad_id for c in candidates}),
+                    "active_limits": [str(l.get("reason") or "") for l in active_lims],
+                    "brief_excerpt": brief[:400],
+                },
+                sort_keys=True,
+            )
+            model_payload, usage_rec = active_adapter.interpret(model_prompt, response_schema=INTERPRETATION_RESPONSE_SCHEMA)
+            # Merge conservative semantic flags from structured model interpretation
+            m_grains = list(req_spec.guardrail_grains)
+            if model_payload.get("require_pooled_account_guardrail") and GuardrailGrain.ACCOUNT not in m_grains:
+                m_grains.append(GuardrailGrain.ACCOUNT)
+            if model_payload.get("require_per_market_guardrail") and GuardrailGrain.MARKET not in m_grains:
+                m_grains.append(GuardrailGrain.MARKET)
+            req_spec = ExtractedRequirementSpec(
+                **{
+                    **req_spec.__dict__,
+                    "guardrail_grains": tuple(m_grains),
+                    "requires_audio_inspection": req_spec.requires_audio_inspection or bool(model_payload.get("require_audio_check")),
+                    "requires_media_inspection": req_spec.requires_media_inspection or bool(model_payload.get("require_creative_audit")),
+                    "requires_proposed_followup": req_spec.requires_proposed_followup or bool(model_payload.get("require_proposed_followup")),
+                    "required_crop_top_pct": req_spec.required_crop_top_pct if req_spec.required_crop_top_pct is not None else model_payload.get("crop_top_pct"),
+                }
+            )
+            for rf in model_payload.get("risk_flags") or []:
+                uncertainty_notes.append(f"Model risk flag: {rf}")
+
         # Multimodal creative audit & mandatory 10-point exclusion verification
         creative_findings: list[dict[str, Any]] = []
         verified_excluded_keys: set[tuple[str, str]] = set()
         ex_summaries: list[ExclusionSummary] = []
+        cand_map = {(c.ad_id, c.scope_id): c for c in candidates}
+        requires_silent_audio = bool(
+            req_spec.requires_audio_inspection
+            and re.search(r"\b(?:silent|soundless|no\s+(?:spoken|voice)|mute)\b", f"{req.question}\n{brief}", re.I)
+        )
+
+        # Collect all (ad_id, scope_id) keys relevant in continuous candidates or discrete options
+        ad_to_keys: dict[str, list[tuple[str, str]]] = {}
+        for k in cand_map:
+            ad_to_keys.setdefault(k[0], []).append(k)
+        for opt in discrete_options or []:
+            for lg in opt.get("legs", []):
+                k = (str(lg["ad_id"]), str(lg["scope_id"]))
+                if k not in ad_to_keys.get(k[0], []):
+                    ad_to_keys.setdefault(k[0], []).append(k)
+
+        # Guardrails spec for optimizer & counterfactuals
+        g_specs = [
+            GuardrailSpec(grain=gr, operator=req.secondary_operator, limit_pct=req.secondary_limit_pct)
+            for gr in req_spec.guardrail_grains
+        ]
+        if req_spec.per_market_limit_pct is not None:
+            g_specs = [
+                GuardrailSpec(
+                    grain=g.grain,
+                    operator=req.secondary_operator,
+                    limit_pct=req_spec.per_market_limit_pct if g.grain == GuardrailGrain.MARKET else req.secondary_limit_pct,
+                )
+                for g in g_specs
+            ]
 
         for aid, ad in sorted(ads.items()):
             mm = self.media_verifier.verify_creative(
@@ -230,8 +386,97 @@ class CampaignGuardOrchestrator:
                 "scripts": mm.script_diagnostics.get("scripts", []),
                 "uncertainties": list(mm.uncertainties),
             })
-            if mm.address_state in (ObservationState.UNREADABLE, ObservationState.CONFLICTING, ObservationState.INSPECTION_FAILED):
-                uncertainty_notes.append(f"Media inspection incomplete/conflicting on {aid}: {mm.address_state.value}")
+
+            # Translate consequential creative findings into EvidenceRecords & Eligibility decisions automatically
+            violates_addr = mm.address_state == ObservationState.DETECTED
+            violates_audio = requires_silent_audio and mm.audio_state == ObservationState.DETECTED
+            incomplete_media = (
+                bool(ad.get("media_paths"))
+                and (
+                    mm.address_state in (ObservationState.UNREADABLE, ObservationState.OCCLUDED, ObservationState.CONFLICTING, ObservationState.INSPECTION_FAILED)
+                    or (requires_silent_audio and mm.audio_state in (ObservationState.INSPECTION_FAILED, ObservationState.CONFLICTING))
+                )
+            )
+            if incomplete_media:
+                uncertainty_notes.append(f"Media inspection incomplete/conflicting on {aid}: {mm.address_state.value}/{mm.audio_state.value}")
+
+            if violates_addr or violates_audio or incomplete_media:
+                ev_id = f"mm_obs_{aid}"
+                ev_records[ev_id] = EvidenceRecord(
+                    source_id=ev_id,
+                    source_type="multimodal_observation",
+                    request_id=req.request_id,
+                    campaign_id=req.campaign_id,
+                    authority_tier=AuthorityTier.OPERATIONAL_LOG,
+                    ad_id=aid,
+                    measurement_status=MeasurementStatus.UNAVAILABLE if incomplete_media else MeasurementStatus.CONFIRMED,
+                    quoted_fields={
+                        "address_state": mm.address_state.value,
+                        "audio_state": mm.audio_state.value,
+                        "details": list(mm.address_details),
+                        "crop_top_pct": mm.crop_top_pct,
+                    },
+                )
+                for key_ad, key_sid in sorted(ad_to_keys.get(aid, [])):
+                    if exclusion_overrides and (key_ad, key_sid) in exclusion_overrides:
+                        continue
+                    audit = audit_candidate_exclusion(
+                        request_id=req.request_id,
+                        ad_id=key_ad,
+                        scope_id=key_sid,
+                        scope_market=scopes.get(key_sid, {}).get("region"),
+                        as_of=req.as_of,
+                        cited_records=[ev_records[ev_id]],
+                        observation_complete=not incomplete_media,
+                        observation_violates_rule=True if (violates_addr or violates_audio) else None,
+                        proposed_excluded=True,
+                    )
+                    if discrete_options:
+                        audit = evaluate_exclusion_counterfactual(
+                            audit,
+                            lambda exclude_it, k=(key_ad, key_sid): (
+                                (lambda r: (r.allocations, float(r.objective_value)))(
+                                    solve_discrete_milp(
+                                        budget_usd=req.budget_usd,
+                                        options=discrete_options,
+                                        guardrails=g_specs,
+                                        objective=req.objective,
+                                        scope_caps={sid_s: Decimal(str(sc_s["max_spend_usd"])) for sid_s, sc_s in scopes.items() if sc_s.get("max_spend_usd") is not None},
+                                        ad_caps=ad_caps,
+                                        incentive_cost_usd=req.incentive_cost_usd or Decimal("0"),
+                                        excluded_keys=(verified_excluded_keys | ({k} if exclude_it else set())),
+                                    )
+                                )
+                            ),
+                        )
+                    elif candidates:
+                        audit = evaluate_exclusion_counterfactual(
+                            audit,
+                            lambda exclude_it, k=(key_ad, key_sid): (
+                                (lambda r: (r.allocations, float(r.objective_value)))(
+                                    solve_continuous_lp(
+                                        req.budget_usd,
+                                        candidates,
+                                        shared_caps=shared_caps,
+                                        objective=req.objective,
+                                        excluded_keys=(verified_excluded_keys | ({k} if exclude_it else set())),
+                                        guardrails=g_specs,
+                                    )
+                                )
+                            ),
+                        )
+                    if audit.state == ExclusionState.VERIFIED_EXCLUSION:
+                        verified_excluded_keys.add((key_ad, key_sid))
+                    ex_summaries.append(
+                        ExclusionSummary(
+                            ad_id=key_ad,
+                            scope_id=key_sid,
+                            state=audit.state.value,
+                            reason="; ".join(audit.reasons),
+                            source_ids=audit.cited_source_ids,
+                            changes_optimal_allocation=audit.would_change_optimal_allocation,
+                        )
+                    )
 
         for (aid, sid), ov in sorted((exclusion_overrides or {}).items()):
             cited = [ev_records[x] for x in ov.get("source_ids", []) if x in ev_records]
@@ -257,6 +502,7 @@ class CampaignGuardOrchestrator:
                                 shared_caps=shared_caps,
                                 objective=req.objective,
                                 excluded_keys=(verified_excluded_keys | ({k} if exclude_it else set())),
+                                guardrails=g_specs,
                             )
                         )
                     ),
@@ -274,21 +520,6 @@ class CampaignGuardOrchestrator:
                 )
             )
 
-        # Guardrails spec for optimizer
-        g_specs = [
-            GuardrailSpec(grain=gr, operator=req.secondary_operator, limit_pct=req.secondary_limit_pct)
-            for gr in req_spec.guardrail_grains
-        ]
-        if req_spec.per_market_limit_pct is not None:
-            g_specs = [
-                GuardrailSpec(
-                    grain=g.grain,
-                    operator=req.secondary_operator,
-                    limit_pct=req_spec.per_market_limit_pct if g.grain == GuardrailGrain.MARKET else req.secondary_limit_pct,
-                )
-                for g in g_specs
-            ]
-
         if discrete_options:
             solver_rep = solve_discrete_milp(
                 budget_usd=req.budget_usd,
@@ -298,6 +529,7 @@ class CampaignGuardOrchestrator:
                 scope_caps={sid: Decimal(str(sc["max_spend_usd"])) for sid, sc in scopes.items() if sc.get("max_spend_usd") is not None},
                 ad_caps=ad_caps,
                 incentive_cost_usd=req.incentive_cost_usd or Decimal("0"),
+                excluded_keys=verified_excluded_keys,
             )
         else:
             solver_rep = solve_continuous_lp(
@@ -306,10 +538,10 @@ class CampaignGuardOrchestrator:
                 shared_caps=shared_caps,
                 objective=req.objective,
                 excluded_keys=verified_excluded_keys,
+                guardrails=g_specs,
             )
 
         # Build SelectedAllocationEntry list & GuardrailCheckSummary list from winning plan
-        cand_map = {(c.ad_id, c.scope_id): c for c in candidates}
         sel_entries: list[SelectedAllocationEntry] = []
         guardrail_checks: list[GuardrailCheckSummary] = []
 
@@ -358,11 +590,14 @@ class CampaignGuardOrchestrator:
                         passes = check_threshold_exact(nm, dn, gs.operator, gs.limit_pct)
                         guardrail_checks.append(GuardrailCheckSummary(gs.grain, m, req.secondary_metric, nm, dn, pct, gs.operator, gs.limit_pct, MeasurementStatus.PROJECTED, passes, True))
         else:
+            alloc_pairs: list[tuple[CandidateEvaluation, Decimal]] = []
             for a in solver_rep.allocations:
                 aid = str(a["ad_variant_id"])
                 sid = str(a["scope"]["scope_id"])
                 c = cand_map.get((aid, sid))
                 sp = Decimal(str(a["allocation_usd"]))
+                if c:
+                    alloc_pairs.append((c, sp))
                 outs = round_2(sp * (c.efficiency_per_dollar or Decimal("0"))) if c and req.objective != Objective.NET_VALUE else Decimal(c.outcomes or 0 if c else 0)
                 sel_entries.append(
                     SelectedAllocationEntry(
@@ -378,22 +613,41 @@ class CampaignGuardOrchestrator:
                         is_projected=False,
                     )
                 )
-                if c:
-                    guardrail_checks.append(
-                        GuardrailCheckSummary(
-                            GuardrailGrain.AD_SCOPE,
-                            f"({aid}, {sid})",
-                            req.secondary_metric,
-                            c.sec_numerator,
-                            c.sec_denominator,
-                            c.secondary_pct,
-                            req.secondary_operator,
-                            req.secondary_limit_pct,
-                            c.secondary_status,
-                            c.meets_limit,
-                            False,
+            for gs in g_specs:
+                if gs.grain == GuardrailGrain.AD_SCOPE:
+                    for c, _sp in alloc_pairs:
+                        guardrail_checks.append(
+                            GuardrailCheckSummary(
+                                GuardrailGrain.AD_SCOPE,
+                                f"({c.ad_id}, {c.scope_id})",
+                                req.secondary_metric,
+                                c.sec_numerator,
+                                c.sec_denominator,
+                                c.secondary_pct,
+                                gs.operator,
+                                gs.limit_pct,
+                                c.secondary_status,
+                                c.meets_limit,
+                                False,
+                            )
                         )
+                elif gs.grain == GuardrailGrain.ACCOUNT and alloc_pairs:
+                    num_d = sum((sp * Decimal(c.sec_numerator) / c.spend_usd for c, sp in alloc_pairs if c.spend_usd > 0), Decimal("0"))
+                    den_d = sum((sp * Decimal(c.sec_denominator) / c.spend_usd for c, sp in alloc_pairs if c.spend_usd > 0), Decimal("0"))
+                    pct = round_2((num_d * Decimal("100")) / den_d) if den_d > 0 else None
+                    passes = (num_d * Decimal("100") <= gs.limit_pct * den_d + Decimal("0.01")) if (den_d > 0 and gs.operator == "<=") else (num_d * Decimal("100") >= gs.limit_pct * den_d if den_d > 0 else None)
+                    guardrail_checks.append(
+                        GuardrailCheckSummary(gs.grain, "account", req.secondary_metric, int(round(num_d)), int(round(den_d)), pct, gs.operator, gs.limit_pct, MeasurementStatus.PROJECTED, passes, True)
                     )
+                elif gs.grain == GuardrailGrain.MARKET and alloc_pairs:
+                    for mkt in sorted({c.market for c, _ in alloc_pairs}):
+                        num_d = sum((sp * Decimal(c.sec_numerator) / c.spend_usd for c, sp in alloc_pairs if c.market == mkt and c.spend_usd > 0), Decimal("0"))
+                        den_d = sum((sp * Decimal(c.sec_denominator) / c.spend_usd for c, sp in alloc_pairs if c.market == mkt and c.spend_usd > 0), Decimal("0"))
+                        pct = round_2((num_d * Decimal("100")) / den_d) if den_d > 0 else None
+                        passes = (num_d * Decimal("100") <= gs.limit_pct * den_d + Decimal("0.01")) if (den_d > 0 and gs.operator == "<=") else (num_d * Decimal("100") >= gs.limit_pct * den_d if den_d > 0 else None)
+                        guardrail_checks.append(
+                            GuardrailCheckSummary(gs.grain, mkt, req.secondary_metric, int(round(num_d)), int(round(den_d)), pct, gs.operator, gs.limit_pct, MeasurementStatus.PROJECTED, passes, True)
+                        )
 
         # Assess all experiment slots jointly
         slot_assessments: list[ExperimentSlotAssessment] = []
@@ -451,6 +705,20 @@ class CampaignGuardOrchestrator:
             solver_optimal=solver_rep.optimality_verified,
             uncertainty_notes=tuple(uncertainty_notes),
             provenance={"superseded_ad_limit_ids": superseded_lim_ids},
+            execution_telemetry={
+                "actual_execution_mode": usage_rec.mode if usage_rec else "SIMULATED_OFFLINE",
+                "requested_mode": requested_mode,
+                "model_calls": 1 if usage_rec and usage_rec.mode != "SIMULATED_OFFLINE" else 0,
+                "provider": usage_rec.provider if usage_rec else "local_deterministic",
+                "model": usage_rec.model if usage_rec else "none",
+                "prompt_tokens": usage_rec.prompt_tokens if usage_rec else None,
+                "completion_tokens": usage_rec.completion_tokens if usage_rec else None,
+                "total_tokens": usage_rec.total_tokens if usage_rec else None,
+                "retries": usage_rec.retries if usage_rec else 0,
+                "latency_ms": usage_rec.latency_ms if usage_rec else 0.0,
+                "usage_metadata_present": usage_rec.usage_metadata_present if usage_rec else False,
+                "model_summary_note": model_payload.get("summary_note") if model_payload else None,
+            },
         )
 
         disposition, triggers = evaluate_escalation_triggers(prelim_cert, req_spec.ambiguity_flags)

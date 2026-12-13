@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import struct
 import subprocess
 import tempfile
@@ -17,6 +18,24 @@ from typing import Any
 from PIL import Image, ImageStat
 
 from ..security.guards import ALLOWED_MEDIA_EXTENSIONS, ensure_safe_subpath
+from .ocr_backend import get_default_ocr_callback
+
+_ADDRESS_PAT = re.compile(
+    r"(?:\b\d{1,5}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9.'-]{1,24}\s+"
+    r"(?:street|st\.?|ave(?:nue)?|blvd|boulevard|road|rd\.?|lane|ln\.?|dr(?:ive)?|way|pkwy|straße|str\.?|calle|rue)\b"
+    r"|\b\d{1,5}\s*[A-Za-zÀ-ÿ]{3,24}\s*(?:street|ave(?:nue)?|blvd|boulevard|road|lane|drive|pkwy|straße)\b"
+    r"|\b\d{1,5}\s*(?:rue|calle|avenida)\s*[A-Za-zÀ-ÿ]{3,24}\b"
+    r"|\b[A-ZÀ-ÿ][a-zà-ÿ]{2,}\s*(?:Street|Avenue|Boulevard|Road|Lane|Drive|Ave|Blvd|Straße)\b"
+    r"|\b(?:street\s+address|addr(?:ess)?\s*:))",
+    re.IGNORECASE,
+)
+
+
+def detect_address_in_text(text: str) -> bool:
+    """Detect structured street/address cues across English & Latin variants without matching prices or headlines."""
+    if not text or not text.strip():
+        return False
+    return bool(_ADDRESS_PAT.search(text))
 
 
 class ObservationState(str, Enum):
@@ -136,9 +155,10 @@ class MultimodalVerifier:
         media_root: Path,
         ocr_callback: Callable[[Image.Image], dict[str, Any]] | None = None,
         vlm_callback: Callable[[list[Image.Image], str], dict[str, Any]] | None = None,
+        use_local_ocr: bool = False,
     ) -> None:
         self.media_root = Path(media_root).resolve()
-        self.ocr_callback = ocr_callback
+        self.ocr_callback = ocr_callback or (get_default_ocr_callback() if use_local_ocr else None)
         self.vlm_callback = vlm_callback
 
     def verify_creative(
@@ -256,7 +276,7 @@ class MultimodalVerifier:
                     ocr_texts.append(txt)
                     if expected_address_pattern and expected_address_pattern.lower() in txt.lower():
                         ocr_had_text = True
-                    elif any(tok in txt.lower() for tok in ("street", "st.", "ave", "blvd", "road", "rd", "address")):
+                    elif detect_address_in_text(txt):
                         ocr_had_text = True
                 if ores.get("occluded"):
                     uncertainties.append(f"Image {idx} text region marked occluded by OCR.")
@@ -346,7 +366,7 @@ class MultimodalVerifier:
                     rms_db = aud_info.get("rms_dbfs")
                     aud_state = ObservationState.DETECTED if aud_info.get("active_signal") else ObservationState.CONFIRMED_ABSENT
                 else:
-                    aud_state = ObservationState.CONFIRMED_ABSENT
+                    aud_state = ObservationState.INSPECTION_FAILED
             return MultimodalVerificationResult(
                 ad_id=ad_id,
                 media_type="video",

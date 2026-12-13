@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field
 from decimal import Decimal
 from typing import Any
 
@@ -109,6 +111,8 @@ class DecisionCertificate:
     uncertainty_notes: tuple[str, ...] = ()
     review_triggers: tuple[str, ...] = ()
     provenance: dict[str, Any] = field(default_factory=dict)
+    execution_telemetry: dict[str, Any] = field(default_factory=dict)
+    certificate_version: int = 1
 
     @property
     def total_allocated_usd(self) -> Decimal:
@@ -117,3 +121,43 @@ class DecisionCertificate:
     @property
     def budget_conserved(self) -> bool:
         return abs((self.total_allocated_usd + self.unallocated_budget_usd) - self.budget_usd) <= Decimal("0.01")
+
+    @property
+    def digest_sha256(self) -> str:
+        """Canonical immutable SHA-256 digest binding allocations, guardrails, exclusions, slots & disposition."""
+
+        def _norm(v: Any) -> Any:
+            if isinstance(v, Decimal):
+                return str(v.normalize())
+            if hasattr(v, "value"):
+                return v.value
+            if isinstance(v, tuple):
+                return [_norm(x) for x in v]
+            if isinstance(v, list):
+                return [_norm(x) for x in v]
+            if isinstance(v, dict):
+                return {str(k): _norm(val) for k, val in sorted(v.items())}
+            if hasattr(v, "__dataclass_fields__"):
+                return _norm(asdict(v))
+            return v
+
+        payload = _norm({
+            "request_id": self.request_id,
+            "campaign_id": self.campaign_id,
+            "as_of": self.as_of,
+            "objective": self.objective,
+            "budget_usd": self.budget_usd,
+            "selected_allocations": self.selected_allocations,
+            "unallocated_budget_usd": self.unallocated_budget_usd,
+            "guardrail_checks": self.guardrail_checks,
+            "exclusions": self.exclusions,
+            "experiment_slots": self.experiment_slots,
+            "comparisons": self.comparisons,
+            "creative_findings": self.creative_findings,
+            "disposition": self.disposition,
+            "solver_name": self.solver_name,
+            "solver_status": self.solver_status,
+            "certificate_version": self.certificate_version,
+        })
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -1,44 +1,22 @@
 # Measured Benchmark & Verification Results
 
-Every metric below was executed locally under `$0.00` live inference spend (`SIMULATED_OFFLINE` mode) with exact methodology, sample size, and limitations disclosed. Unmeasured quantities are explicitly marked `NOT MEASURED`.
+Every metric below was executed locally on branch `fix/phase2-adversarial-corrections` at `$0.00` live LLM expenditure, with **live**, **mocked**, **simulated**, and **deterministic** evaluations reported separately.
 
-## 1. Before vs After Architectural Comparison
+## 1. Phase 2 Summary Scorecard
 
-| Capability / Evaluation | Frozen Baseline (Hackathon) | CampaignGuard AI (Upgraded) |
-| --- | --- | --- |
-| **Test Suite** | `87 / 87` unittest (`34.765s`) | `27 / 27` pytest + Hypothesis (`3.91s`), Ruff `0` errors |
-| **Rationale Contradiction (`case_442` family)** | **Escaped both verifier & oracle** (`PASS_COMPLIANT`) | **Blocked deterministically** (`DecisionCertificate` + `audit_rationale_against_certificate` + `IndependentReferenceOracle`) |
-| **Joint Experiment Feasibility (`case_459` family)** | **Escaped both verifier & oracle** (`PASS_COMPLIANT`) | **Rejected cleanly** (all conditions evaluated jointly; scheduling separated from creative arms) |
-| **Judge Contradiction (`case_477` family)** | Contradictory `FAIL_SEMANTIC` returned raw | Flagged automatically as `REVIEW_REQUIRED` (`judge_contract.py`) |
-| **Continuous Overlapping Caps (`ad_2+ad_3=80` vs greedy `50`/`0`)** | Greedy failed (`0.0`/`50.0` vs `80.0`) | **HiGHS LP optimal** (`80.00` outcomes, `exact_decimal_verified=True`) |
-| **Discrete Solver Beyond `N=18`** | Crashed with `ValueError` at `N=19` | Solved via HiGHS MILP + Dinkelbach at `N=25` cleanly (`< 2s`) |
-| **Media Path Traversal (`../`)** | **Unblocked** arbitrary file read / SHA-256 leak | Blocked via `PermissionError` (`ensure_safe_subpath`) |
-| **Spreadsheet Formula Injection (`=CMD`)** | Unescaped raw CSV export | Escaped via `escape_csv_formula_cell` without altering machine JSON |
-| **Multimodal Low-Contrast Absence** | Conflated unread text with absent | Explicitly separated as `ObservationState.UNREADABLE` (never `CONFIRMED_ABSENT`) |
-| **Live End-to-End 5,000-Case Provider Run** | **NOT MEASURED** (500 RPD cap) | **NOT MEASURED** (Gemini Free Tier capped at `500 RPD`) |
-| **Real-World Marketer Pilot** | **NOT MEASURED** | **PENDING** (`docs/pilot-protocol.md` prepared) |
+| Component / Evaluation | Mode / Scope | Measured Metric | Honest Limitation |
+| --- | --- | --- | --- |
+| **Test Suite (`pytest -v` + Ruff)** | Offline Automated (`$0.00`) | **`34 / 34` passed** (`51.27s`), Ruff **`0` errors** | FastAPI `TestClient` uses `MockTransport` for HTTP model calls |
+| **MILP Solver (`force_milp=True`)** | Deterministic HiGHS MILP (`30` trials, `3` objectives) | **`30 / 30` exact matches** vs independent pure-Decimal enumerator (`optimality_gap = 0.0`, `scipy_highs_milp` `30/30`) | Linear/binary MILP on finite `N=8` trials; continuous LP assumes constant marginal efficiency |
+| **Genuine Local OCR (`RapidOcrEngine`)** | Deterministic ONNX (`N = 28` diverse Pillow images) | `Address Precision = 1.0`, **`Legible Recall = 0.70 (7/10)`**, `Clutter FP = 0/10`, **`Hard-Pos Abstention = 1.0 (4/4)`** | Missed `3/10` rotated/accented/low-JPEG legible cases; shows real OCR degradation |
+| **Observation-State Routing Harness** | **SIMULATED** (`N = 3` controlled callbacks) | `DETECTED`, `CONFLICTING`, `UNREADABLE` routed accurately | **NOT** an accuracy measurement of OCR or VLM vision |
+| **Live Multimodal VLM** | External VLM API | **NOT MEASURED** | Strict `$0.00` live inference constraint offline |
+| **Blind Locked Holdout + Mutations** | Deterministic + `RapidOCR` (`N = 8` blind scenarios) | **`8 / 8` passed** (`semantic_accuracy = 1.0`), **`25 / 25` cross-family mutations caught**, **`0 / 8` false rejections**, `1` escalation (`ha5_low`) | Synthetic blind scenarios authored for adversarial domain validation |
+| **5,000-Case Diverse Concurrent Load** | `SIMULATED_OFFLINE_CONCURRENT_DIVERSE` (`4` threads, `2%` injected faults) | `4,900` healthy + `100` isolated failures (`0` unexpected errors), **`4,416.1 cases/min`**, `p50=32.82ms`, `p95=115.05ms`, `p99=133.92ms`, RSS `169.95 -> 207.82 MB`, `tracemalloc peak=0.84 MB` (`500`-req slice) | Offline orchestration & solver load; does not reflect live Gemini RPM/TPM network queuing |
+| **Repeated Single-Request Microbenchmark** | `SIMULATED_OFFLINE` (`N = 1,000` single template) | `42.933s` (`1,397.5 cases/min`), `p50=41.05ms`, `p95=49.92ms` | Measures single-case latency floor only (no diversity) |
+| **Real-World Marketer Pilot** | Human field trial | **PENDING** (`docs/pilot-protocol.md`) | No live marketing team usability study completed |
 
-## 2. Empirical Verification Runs (`scripts/run_benchmarks.py`)
-
-### A. 5,000-Request Offline End-to-End Load Test
-- **Methodology:** `CampaignGuardOrchestrator.analyze_request` over SQLite read-only retrieval, Pillow creative check, SciPy HiGHS LP solver, `DecisionCertificate`, and rationale audit (`SIMULATED_OFFLINE_DETERMINISTIC`, `$0.00` spend).
-- **Sample Size:** `5,000` sequential requests.
-- **Measured Results:** `135.564s` total (`2,213.0 cases/minute`), `p50 = 24.831 ms`, `p95 = 40.397 ms`, `p99 = 56.850 ms`, `peak memory = 4.35 MB` (`tracemalloc`).
-- **Limitation:** Measures local SQLite + LP/verification throughput; does not represent live external LLM provider latency under API rate limits.
-
-### B. Optimizer Reference Check (`solve_discrete_milp` & Property-Based LP)
-- **Randomized Exact Check:** `50 / 50` randomized constraint instances (`N = 6` indivisible options) matched brute-force `Decimal` enumeration (`optimality_gap = 0.0`).
-- **Hypothesis Property Check:** `40 / 40` randomized overlapping shared-cap LP tests satisfied exact budget and shared-cap conservation (`Decimal` verified).
-
-### C. Independent Evaluator Mutation Study (`IndependentReferenceOracle`)
-- **Corrupted Decisions Detected (`TPR`):** **`10 / 10` (`100%`)** covering rationale-allocation mismatch, infeasible experiment recommendation, full-budget spend misstatement when unallocated > 0, missing/wrong citations, ineligible scopes, budget imbalance, and suboptimal discrete choice. *(Note: Mutation 10 initially escaped on `"We select $120 full spend"` until `bud_norm` exemptions were restricted strictly to explicit `"budget"`/`"available"` phrases.)*
-- **Valid Alternative False Rejections (`FPR`):** **`0 / 3` (`0.0%`)**.
-
-### D. Multimodal Synthetic Corpus Benchmark (`MultimodalVerifier`)
-- **Sample Size:** `30` Pillow-generated synthetic images (`15` containing legible street address text, `9` high-contrast clean frames, `6` ultra-low-contrast frames).
-- **Measured Results:** `TP = 15`, `FP = 0`, `TN = 9`, `FN = 0`, `Abstained (UNREADABLE) = 6` -> `Precision = 1.0`, `Recall = 1.0`, `FNR = 0.0`, `FPR = 0.0`, `Abstention Rate = 20.0%`.
-- **Limitation:** Measured on synthetic clean/low-contrast images; real-world perspective photography and stylized brand fonts against a live VLM remain **NOT MEASURED** offline.
-
-### E. Calibration (`compute_calibration_metrics`)
-- **Small-Sample Guard:** `N = 3` explicitly refuses threshold validation (`"INSUFFICIENT_LABELED_DATA"`).
-- **Labeled Synthetic Set (`N = 30`):** Computed `Brier score` and `ECE` deterministically (`test_phase10_uncertainty_and_calibration.py`). Real-world calibration on live human-adjudicated campaign outcomes remains **NOT MEASURED**.
+## 2. Empirical Verification Notes (`scripts/run_benchmarks.py`)
+1. **Why Genuine OCR Achieved 70% Rather Than 100% Recall:** Replacing Phase 1's pixel-box check with real `rapidocr_onnxruntime` across arbitrary coordinates, rotations (`±10°`), German/French street names, noise, and low JPEG compression (`quality=12`–`20`) surfaced genuine spacing and character misses (`3/10` legible missed), zero false alarms on `10/10` receipt/promo clutter negatives, and `4/4` `UNREADABLE` abstentions on ultra-low-contrast positive creatives.
+2. **Real Pooled Guardrail Fix:** On `hold_h2_pooled_account` / `test_defect6a`, blending an individually above-limit candidate (`12% > 10%`) with a `0%` candidate yields `35.00` outcomes at `10.00%` pooled account defect rate vs `10.00` outcomes if dropped naively.
+3. **Trust Boundaries & Persistent Review:** `validate_untrusted_caller_specs` rejects unknown ads/scopes and >`5x` forged ROI efficiency (`HTTP 422`), while `PersistentReviewStore` binds every human decision to exact `certificate_digest` + SQLite transitions across process restarts.

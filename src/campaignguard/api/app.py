@@ -1,20 +1,27 @@
-"""Phase 14: FastAPI service for CampaignGuard AI decision support and human review."""
+"""Phase 14 + Phase 2 Hardening: FastAPI service with real ModelAdapter wiring, persistent reviews & trust boundary checks."""
 
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import asdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from ..pipeline.llm_adapter import ModelAdapter, ProviderError
 from ..pipeline.orchestrator import CampaignGuardOrchestrator
 from ..security.guards import escape_csv_formula_cell
+from ..storage.review_store import (
+    PersistentReviewStore,
+    ReviewAuthorizationError,
+    ReviewConflictError,
+)
 from ..storage.sqlite_repo import ReadOnlySQLiteRepo
 
 
@@ -43,21 +50,28 @@ class AnalyzeRequestBody(BaseModel):
 
 
 class ReviewDecisionBody(BaseModel):
-    request_id: str
-    reviewer: str = "marketing_manager"
+    request_id: str = Field(..., min_length=1)
+    certificate_digest: str = Field(..., min_length=16)
+    reviewer: str = Field(..., min_length=1)
+    reviewer_role: str = Field(default="marketing_manager")
     decision: str = Field(..., pattern="^(APPROVED|REJECTED|NEEDS_INFO)$")
     notes: str = ""
 
 
-def create_app(data_dir: Path | None = None) -> FastAPI:
+def create_app(
+    data_dir: Path | None = None,
+    review_db_path: Path | None = None,
+    model_adapter_factory: Callable[[str], ModelAdapter | None] | None = None,
+) -> FastAPI:
     repo_root = Path(__file__).resolve().parents[3]
     resolved_data = Path(data_dir) if data_dir else (repo_root / "examples" / "demo_campaign")
-    app = FastAPI(title="CampaignGuard AI", version="1.0.0")
+    resolved_review_db = Path(review_db_path) if review_db_path else (repo_root / "runtime" / "reviews.sqlite")
+    review_store = PersistentReviewStore(resolved_review_db)
+
+    app = FastAPI(title="CampaignGuard AI", version="2.0.0")
     static_dir = Path(__file__).resolve().parent / "static"
     if static_dir.exists():
         app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-
-    review_log: list[dict[str, Any]] = []
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -66,6 +80,7 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
             "service": "campaignguard-ai",
             "data_dir": resolved_data.name,
             "live_api_configured": bool(os.environ.get("GEMINI_API_KEY", "").strip()),
+            "review_auth_enforced": bool(os.environ.get("CAMPAIGNGUARD_REVIEW_TOKEN", "").strip()),
         }
 
     @app.get("/")
@@ -98,8 +113,13 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
     @app.post("/api/analyze")
     def analyze(body: AnalyzeRequestBody) -> JSONResponse:
-        if body.mode == "LIVE_GEMINI" and not os.environ.get("GEMINI_API_KEY", "").strip():
-            raise HTTPException(status_code=400, detail="LIVE_GEMINI selected but GEMINI_API_KEY is not set.")
+        adapter: ModelAdapter | None = None
+        if model_adapter_factory is not None:
+            adapter = model_adapter_factory(body.mode)
+        elif body.mode == "LIVE_GEMINI":
+            if not os.environ.get("GEMINI_API_KEY", "").strip():
+                raise HTTPException(status_code=400, detail="LIVE_GEMINI selected but GEMINI_API_KEY is not set.")
+            adapter = ModelAdapter(mode="live_gemini")
 
         repo = ReadOnlySQLiteRepo(resolved_data)
         reqs = {r.request_id: r for r in repo.load_requests("requests.csv")}
@@ -108,7 +128,6 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
 
         orch = CampaignGuardOrchestrator(resolved_data)
         req = reqs[body.request_id]
-        # Provide built-in structured options/slots for demo cases showcasing discrete bundles & infeasible slots
         disc = body.discrete_options
         slots = body.experiment_slot_specs
         if disc is None and body.request_id == "demo_discrete_guardrail":
@@ -130,31 +149,74 @@ def create_app(data_dir: Path | None = None) -> FastAPI:
         if body.exclusion_overrides:
             ex_ov = {tuple(k.split("|")): v for k, v in body.exclusion_overrides.items() if "|" in k}
 
-        cert, rationale = orch.analyze_request(
-            req,
-            prefer_signed=body.prefer_signed,
-            discrete_options=disc,
-            experiment_slot_specs=slots,
-            exclusion_overrides=ex_ov,
+        try:
+            cert, rationale = orch.analyze_request(
+                req,
+                prefer_signed=body.prefer_signed,
+                discrete_options=disc,
+                experiment_slot_specs=slots,
+                exclusion_overrides=ex_ov,
+                model_adapter=adapter,
+                requested_mode=body.mode,
+                verify_untrusted_inputs=True,
+            )
+        except ProviderError as exc:
+            raise HTTPException(status_code=502, detail=f"Model provider failed: {exc}") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Untrusted input rejected: {exc}") from exc
+
+        actual_mode = str(cert.execution_telemetry.get("actual_execution_mode") or "SIMULATED_OFFLINE")
+        cert_digest = cert.digest_sha256
+        cert_ver = review_store.register_certificate(
+            request_id=req.request_id,
+            certificate_digest=cert_digest,
+            disposition=cert.disposition.value,
+            execution_mode=actual_mode,
         )
+
         export_rationale = escape_csv_formula_cell(rationale) if body.spreadsheet_safe_csv else rationale
         return JSONResponse({
-            "execution_mode": body.mode,
-            "is_simulated": body.mode == "SIMULATED_OFFLINE",
+            "execution_mode": actual_mode,
+            "requested_mode": body.mode,
+            "is_simulated": actual_mode != "LIVE_GEMINI",
             "disposition": cert.disposition.value,
+            "certificate_digest": cert_digest,
+            "certificate_version": cert_ver,
+            "execution_telemetry": cert.execution_telemetry,
             "certificate": _json_safe(cert),
             "rationale": export_rationale,
         })
 
     @app.post("/api/review")
-    def submit_review(body: ReviewDecisionBody) -> dict[str, Any]:
-        entry = {"request_id": body.request_id, "reviewer": body.reviewer, "decision": body.decision, "notes": body.notes}
-        review_log.append(entry)
-        return {"recorded": True, "total_reviews": len(review_log), "entry": entry}
+    def submit_review(
+        body: ReviewDecisionBody,
+        x_reviewer_token: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        configured_tok = os.environ.get("CAMPAIGNGUARD_REVIEW_TOKEN", "").strip()
+        auth_enforced = bool(configured_tok)
+        tok_valid = bool(configured_tok and x_reviewer_token == configured_tok)
+        try:
+            entry = review_store.submit_review(
+                request_id=body.request_id,
+                certificate_digest=body.certificate_digest,
+                reviewer=body.reviewer,
+                reviewer_role=body.reviewer_role,
+                decision=body.decision,
+                notes=body.notes,
+                auth_enforced=auth_enforced,
+                token_valid=tok_valid,
+            )
+        except ReviewAuthorizationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ReviewConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        all_revs = review_store.list_reviews()
+        return {"recorded": True, "total_reviews": len(all_revs), "entry": entry}
 
     @app.get("/api/reviews")
-    def get_reviews() -> dict[str, Any]:
-        return {"reviews": review_log}
+    def get_reviews(request_id: str | None = None) -> dict[str, Any]:
+        return {"reviews": review_store.list_reviews(request_id=request_id)}
 
     return app
 

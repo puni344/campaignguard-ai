@@ -200,10 +200,21 @@ class IndependentReferenceOracle:
                         checks["experiment_feasible"] = False
                         findings.append("Proposed comparison claims fits_deadline=True when no slot meets deadline.")
 
-        # Independent brute-force optimality verification for tiny discrete benchmarks (N <= 10)
-        if discrete_options and len(discrete_options) <= 10:
+        # Independent discrete optimality & multi-grain guardrail verification (supports CPO, MAX_OUTCOMES, NET_VALUE)
+        if discrete_options and len(discrete_options) <= 14:
             lim = _d(request["secondary_limit_pct"])
-            best_out = Decimal("-1")
+            op = str(request.get("secondary_operator", "<="))
+            obj_mode = str(request.get("objective", "max_confirmed_outcomes"))
+            incentive = _d(request.get("incentive_cost_usd", 0) or 0)
+            grains = request.get("guardrail_grains") or ["account", "market"]
+
+            def _ind_rate_ok(nm: int, dn: int) -> bool:
+                if dn <= 0:
+                    return False
+                lhs, rhs = Decimal(nm) * Decimal("100"), lim * Decimal(dn)
+                return lhs <= rhs if op == "<=" else lhs >= rhs
+
+            best_score: Decimal | None = None
             for mask in range(1, 1 << len(discrete_options)):
                 sub = [discrete_options[i] for i in range(len(discrete_options)) if (mask >> i) & 1]
                 ids = {o["option_id"] for o in sub}
@@ -212,33 +223,97 @@ class IndependentReferenceOracle:
                 sp = sum((_d(l["spend_usd"]) for o in sub for l in o["legs"]), Decimal("0"))
                 if sp > budget:
                     continue
-                # Check per-market & account rate independently
-                by_mkt: dict[str, list[int]] = {}
-                for o in sub:
+                if "account" in grains:
+                    acc_nm = sum(int(l.get("sec_num", 0)) for o in sub for l in o["legs"])
+                    acc_dn = sum(int(l.get("sec_den", 0)) for o in sub for l in o["legs"])
+                    if not _ind_rate_ok(acc_nm, acc_dn):
+                        continue
+                if "market" in grains:
+                    by_mkt: dict[str, list[int]] = {}
+                    for o in sub:
+                        for l in o["legs"]:
+                            m = l.get("region") or l["scope_id"]
+                            by_mkt.setdefault(m, [0, 0])
+                            by_mkt[m][0] += int(l.get("sec_num", 0))
+                            by_mkt[m][1] += int(l.get("sec_den", 0))
+                    if any(not _ind_rate_ok(nm, dn) for nm, dn in by_mkt.values()):
+                        continue
+                if "ad_scope" in grains:
+                    if any(not _ind_rate_ok(int(l.get("sec_num", 0)), int(l.get("sec_den", 0))) for o in sub for l in o["legs"]):
+                        continue
+
+                tot_out = sum((_d(l["outcomes"]) for o in sub for l in o["legs"]), Decimal("0"))
+                if obj_mode == "cost_per_outcome":
+                    if tot_out <= 0:
+                        continue
+                    sc = -(sp / tot_out)
+                elif obj_mode == "net_value":
+                    sc = Decimal("0")
+                    for o in sub:
+                        for l in o["legs"]:
+                            cpo_val = _d(l.get("contribution_per_outcome_usd", 0) or 0) - incentive
+                            sc += _d(l["outcomes"]) * cpo_val - _d(l["spend_usd"])
+                    if sc <= 0:
+                        continue
+                else:
+                    sc = tot_out
+                if best_score is None or sc > best_score:
+                    best_score = sc
+
+            # Compute score for actually selected options
+            selected_sub = []
+            for o in discrete_options:
+                if o["legs"] and all(
+                    any(
+                        a["ad_variant_id"] == lg["ad_id"]
+                        and a["scope"]["scope_id"] == lg["scope_id"]
+                        and _d(a["allocation_usd"]) == _d(lg["spend_usd"])
+                        for a in allocs
+                    )
+                    for lg in o["legs"]
+                ):
+                    selected_sub.append(o)
+            act_out = sum((_d(l["outcomes"]) for o in selected_sub for l in o["legs"]), Decimal("0"))
+            act_sp = sum((_d(l["spend_usd"]) for o in selected_sub for l in o["legs"]), Decimal("0"))
+            act_ok = bool(selected_sub)
+            if act_ok and "account" in grains:
+                act_ok = _ind_rate_ok(
+                    sum(int(l.get("sec_num", 0)) for o in selected_sub for l in o["legs"]),
+                    sum(int(l.get("sec_den", 0)) for o in selected_sub for l in o["legs"]),
+                )
+            if act_ok and "market" in grains:
+                act_mkt: dict[str, list[int]] = {}
+                for o in selected_sub:
                     for l in o["legs"]:
                         m = l.get("region") or l["scope_id"]
-                        by_mkt.setdefault(m, [0, 0])
-                        by_mkt[m][0] += int(l.get("sec_num", 0))
-                        by_mkt[m][1] += int(l.get("sec_den", 0))
-                if any(dn == 0 or Decimal(nm) * Decimal("100") > lim * Decimal(dn) for nm, dn in by_mkt.values()):
-                    continue
-                outs = sum((_d(l["outcomes"]) for o in sub for l in o["legs"]), Decimal("0"))
-                if outs > best_out:
-                    best_out = outs
-            # Compute actual funded outcomes
-            actual_out = Decimal("0")
-            # Match funded spend map cleanly
-            for o in discrete_options:
-                if len(o["legs"]) == 1:
-                    l0 = o["legs"][0]
-                    if any(a["ad_variant_id"] == l0["ad_id"] and a["scope"]["scope_id"] == l0["scope_id"] and _d(a["allocation_usd"]) == _d(l0["spend_usd"]) for a in allocs):
-                        actual_out += _d(l0["outcomes"])
-                elif len(o["legs"]) == 2:
-                    if all(any(a["ad_variant_id"] == lg["ad_id"] and a["scope"]["scope_id"] == lg["scope_id"] and _d(a["allocation_usd"]) == _d(lg["spend_usd"]) for a in allocs) for lg in o["legs"]):
-                        actual_out += sum((_d(lg["outcomes"]) for lg in o["legs"]), Decimal("0"))
-            if best_out > actual_out:
-                checks["optimality_verified"] = False
-                findings.append(f"Suboptimal discrete selection: actual outcomes={actual_out} < reference optimum={best_out}.")
+                        act_mkt.setdefault(m, [0, 0])
+                        act_mkt[m][0] += int(l.get("sec_num", 0))
+                        act_mkt[m][1] += int(l.get("sec_den", 0))
+                act_ok = not any(not _ind_rate_ok(nm, dn) for nm, dn in act_mkt.values())
+            if not act_ok and allocs:
+                checks["scope_eligible"] = False
+                findings.append("Selected discrete plan violates independent pooled guardrail check.")
+            if best_score is not None:
+                if obj_mode == "cost_per_outcome":
+                    act_sc = -(act_sp / act_out) if act_out > 0 else None
+                elif obj_mode == "net_value":
+                    act_sc = sum(
+                        _d(l["outcomes"]) * (_d(l.get("contribution_per_outcome_usd", 0) or 0) - incentive) - _d(l["spend_usd"])
+                        for o in selected_sub for l in o["legs"]
+                    )
+                else:
+                    act_sc = act_out
+                if act_sc is None or best_score > act_sc + Decimal("0.0001"):
+                    checks["optimality_verified"] = False
+                    findings.append(f"Suboptimal discrete selection for {obj_mode}: actual={act_sc} < reference optimum={best_score}.")
+
+        # Block prohibited creatives funded in allocations
+        creative_findings = output_record.get("creative_findings") or []
+        detected_bad_ads = {str(cf["ad_id"]).lower() for cf in creative_findings if cf.get("address_state") == "DETECTED"}
+        for aid in funded_ads:
+            if aid in detected_bad_ads:
+                checks["scope_eligible"] = False
+                findings.append(f"Funded ad {aid} has detected prohibited creative address.")
 
         # Citations non-empty & funded ads covered
         ref_ids = {str(r.get("source_id") or "") for r in refs}
