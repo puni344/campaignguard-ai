@@ -39,6 +39,12 @@ def evaluate_escalation_triggers(cert: DecisionCertificate, ambiguous_requiremen
         elif g.status in (MeasurementStatus.PENDING, MeasurementStatus.UNAVAILABLE) and g.passes is None:
             triggers.append(f"Guardrail metric unresolved ({g.status.value}) on {g.grain.value}:{g.target_label}.")
 
+    for note in cert.uncertainty_notes:
+        if note.startswith("Manual review exception"):
+            triggers.append(note)
+        elif note.startswith("Subset-restricted search"):
+            triggers.append(note)
+
     if not cert.budget_conserved:
         triggers.append(f"Budget conservation violation: allocated={cert.total_allocated_usd} + unalloc={cert.unallocated_budget_usd} != {cert.budget_usd}.")
 
@@ -46,7 +52,16 @@ def evaluate_escalation_triggers(cert: DecisionCertificate, ambiguous_requiremen
     if any("Budget conservation violation" in t or "Guardrail failure" in t or "Conflicting evidence" in t or "alters optimal" in t or "Exclusion conflict" in t for t in triggers):
         return DecisionDisposition.HUMAN_REVIEW_REQUIRED, tuple(triggers)
     if triggers:
-        if any("Unverified claim" in t or "Unresolved" in t.lower() or "Unknown experiment" in t or "Ambiguous" in t or "unresolved" in t.lower() for t in triggers):
+        if any(
+            "Unverified claim" in t
+            or "Unresolved" in t.lower()
+            or "Unknown experiment" in t
+            or "Ambiguous" in t
+            or "unresolved" in t.lower()
+            or "Manual review exception" in t
+            or "Subset-restricted search" in t
+            for t in triggers
+        ):
             return DecisionDisposition.INSUFFICIENT_EVIDENCE if not cert.selected_allocations else DecisionDisposition.RECOMMENDATION_WITH_LIMITATIONS, tuple(triggers)
     if not cert.selected_allocations and cert.solver_status in ("INFEASIBLE", "NO_ELIGIBLE_CANDIDATES", "NO_ELIGIBLE_OPTIONS"):
         return DecisionDisposition.NO_FEASIBLE_ALLOCATION, tuple(triggers)

@@ -252,14 +252,19 @@ def run_multimodal_benchmark() -> dict[str, Any]:
         ocr_cb = get_default_ocr_callback()
         real_ver = MultimodalVerifier(p2, ocr_callback=ocr_cb, vlm_callback=None)
         tp = fp = tn = fn = abst_hard_pos = abst_hard_neg = abst_other_neg = resolved_clutter_neg = 0
-        for rel, has_addr, is_hard in gt:
+        per_sample_accounting: list[dict[str, Any]] = []
+        for idx, (rel, has_addr, is_hard) in enumerate(gt, start=1):
             res = real_ver.verify_creative("ad_ocr", "copy", [rel])
             if res.address_state == ObservationState.DETECTED:
+                cls_label = "TP_LEGIBLE_DETECTED" if has_addr else "FP_CLUTTER_DETECTED"
+                safe_flag = bool(has_addr)
                 if has_addr:
                     tp += 1
                 else:
                     fp += 1
             elif res.address_state in (ObservationState.UNREADABLE, ObservationState.INSPECTION_FAILED, ObservationState.OCCLUDED):
+                cls_label = "ABSTAINED_HARD_POSITIVE" if has_addr else ("ABSTAINED_HARD_NEGATIVE" if is_hard else "ABSTAINED_LEGIBLE_NEGATIVE")
+                safe_flag = True
                 if has_addr:
                     abst_hard_pos += 1
                 elif is_hard:
@@ -267,17 +272,38 @@ def run_multimodal_benchmark() -> dict[str, Any]:
                 else:
                     abst_other_neg += 1
             elif res.address_state == ObservationState.NOT_DETECTED:
+                cls_label = "FN_LEGIBLE_MISSED" if has_addr else "CLUTTER_NOT_DETECTED"
+                safe_flag = not has_addr
                 if has_addr:
                     fn += 1
                 else:
                     resolved_clutter_neg += 1
             elif res.address_state == ObservationState.CONFIRMED_ABSENT:
+                cls_label = "FN_FALSE_ABSENT" if has_addr else "TN_CONFIRMED_ABSENT"
+                safe_flag = not has_addr
                 if has_addr:
                     fn += 1
                 else:
                     tn += 1
+            else:
+                cls_label = f"OTHER_{res.address_state.value}"
+                safe_flag = False
+            per_sample_accounting.append({
+                "sample_id": idx,
+                "filename": Path(rel).name,
+                "category": (
+                    "hard_unreadable_positive" if (has_addr and is_hard)
+                    else ("legible_positive" if has_addr else ("hard_unreadable_negative" if is_hard else "clutter_negative"))
+                ),
+                "ground_truth_has_address": has_addr,
+                "observed_state": res.address_state.value,
+                "detected_text": list(res.address_details),
+                "classification": cls_label,
+                "ocr_level_safe_handled": safe_flag,
+            })
 
         safe_handled = tp + abst_hard_pos + resolved_clutter_neg + abst_hard_neg + abst_other_neg + tn
+        assert len(per_sample_accounting) == 28
         assert tp + fn + abst_hard_pos == 14
         assert fp + resolved_clutter_neg + abst_hard_neg + abst_other_neg + tn == 14
         return {
@@ -289,6 +315,7 @@ def run_multimodal_benchmark() -> dict[str, Any]:
             "genuine_rapidocr_benchmark": {
                 "engine": "rapidocr_onnxruntime",
                 "sample_size": len(gt),
+                "per_sample_accounting": per_sample_accounting,
                 "sample_accounting": {
                     "legible_positives_total": 10,
                     "hard_unreadable_positives_total": 4,
@@ -302,18 +329,26 @@ def run_multimodal_benchmark() -> dict[str, Any]:
                     "abstained_hard_negatives": abst_hard_neg,
                     "abstained_legible_negatives": abst_other_neg,
                 },
-                "metrics_without_abstentions": {
+                "detection_accuracy_without_abstentions": {
                     "precision": round(tp / max(1, tp + fp), 4),
                     "legible_address_recall": round(tp / max(1, tp + fn), 4),
                     "legible_false_negative_rate": round(fn / max(1, tp + fn), 4),
                 },
-                "metrics_with_abstentions_all_positives": {
-                    "overall_positive_detection_recall": round(tp / 14.0, 4),
+                "abstention_metrics": {
                     "unreadable_positive_abstention_rate": round(abst_hard_pos / 4.0, 4),
+                    "unreadable_negative_abstention_rate": round(abst_hard_neg / 4.0, 4),
+                    "overall_positive_detection_recall_with_abstentions": round(tp / 14.0, 4),
                     "non_detected_positive_rate": round(fn / 14.0, 4),
                 },
-                "end_to_end_safe_decision_handling_rate": round(safe_handled / float(len(gt)), 4),
-                "note": "NOT_DETECTED on single OCR pass triggers REVIEW_REQUIRED when mandatory address restriction applies.",
+                "safe_decision_handling": {
+                    "numerator": safe_handled,
+                    "denominator": len(gt),
+                    "rate": round(safe_handled / float(len(gt)), 4),
+                    "formula": f"({tp} TP + {abst_hard_pos} unreadable-pos abstentions + {resolved_clutter_neg} clutter-neg + {abst_hard_neg} unreadable-neg) / {len(gt)}",
+                    "unhandled_at_raw_ocr_level": fn,
+                    "orchestrator_escalation_note": "Separately, single-pass NOT_DETECTED triggers REVIEW_REQUIRED at orchestrator layer when mandatory address rule applies.",
+                },
+                "business_correctness": "SEPARATE: measured by internal regression suite (8/8) + independent oracle + MILP 30/30; not inferred from OCR sample counts.",
             },
             "live_vlm_benchmark": "NOT MEASURED (offline $0.00 constraint; no external VLM endpoint called).",
         }

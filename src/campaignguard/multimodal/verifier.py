@@ -23,7 +23,10 @@ from .ocr_backend import get_default_ocr_callback
 _ADDRESS_PAT = re.compile(
     r"(?:\b\d{1,5}\s+[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ0-9.'-]{1,24}\s+"
     r"(?:street|st\.?|ave(?:nue)?|blvd|boulevard|road|rd\.?|lane|ln\.?|dr(?:ive)?|way|pkwy|straße|str\.?|calle|rue|terrace|ter\.?|court|ct\.?|place|pl\.?|circle|cir\.?|plaza|alley|sq\.?|square|trail)\b"
+    r"(?:\s+(?:north|south|east|west|ne|nw|se|sw|n|s|e|w)\.?\b)?"
+    r"(?:,?\s*(?:suite|ste\.?|apt\.?|unit|fl\.?|floor|rm\.?)\s+#?[A-Za-z0-9-]+\b)?"
     r"|\b\d{1,5}\s*[A-Za-zÀ-ÿ]{3,24}\s*(?:street|ave(?:nue)?|blvd|boulevard|road|lane|drive|pkwy|straße|terrace|court|place|circle|plaza|alley)\b"
+    r"(?:\s+(?:north|south|east|west|ne|nw|se|sw|n|s|e|w)\.?\b)?"
     r"|\b\d{1,5}\s*(?:rue|calle|avenida)\s*[A-Za-zÀ-ÿ]{3,24}\b"
     r"|\b[A-ZÀ-ÿ][a-zà-ÿ]{2,}\s*(?:Street|Avenue|Boulevard|Road|Lane|Drive|Ave|Blvd|Straße|Terrace|Court|Place|Circle|Plaza)\b"
     r"|\b(?:street\s+address|addr(?:ess)?\s*:))",

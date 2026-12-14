@@ -156,6 +156,14 @@ class PersistentReviewStore:
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(analyzed_certificates)").fetchall()}
+            if "certificate_json" not in cols:
+                conn.execute("ALTER TABLE analyzed_certificates ADD COLUMN certificate_json TEXT NOT NULL DEFAULT '{}'")
+            if "is_superseded" not in cols:
+                conn.execute("ALTER TABLE analyzed_certificates ADD COLUMN is_superseded INTEGER NOT NULL DEFAULT 0")
+            if "superseded_by_digest" not in cols:
+                conn.execute("ALTER TABLE analyzed_certificates ADD COLUMN superseded_by_digest TEXT")
+            conn.commit()
 
     def register_certificate(
         self,

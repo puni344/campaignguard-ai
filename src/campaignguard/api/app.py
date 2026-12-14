@@ -141,6 +141,11 @@ def create_app(
                 status_code=422,
                 detail="Untrusted caller exclusion_overrides are prohibited; use authenticated POST /api/override.",
             )
+        if body.prefer_signed is not True:
+            raise HTTPException(
+                status_code=422,
+                detail="Caller cannot disable mandatory signed-reconciliation authority hierarchy (prefer_signed=False prohibited).",
+            )
 
         adapter: ModelAdapter | None = None
         if model_adapter_factory is not None:
@@ -242,19 +247,40 @@ def create_app(
             scopes = {s["scope_id"] for s in repo.get_scopes(req.request_id)}
             delivs = repo.get_deliveries(req.request_id, req.as_of)
             ads = repo.get_ads(req.request_id, req.campaign_id, req.as_of, deliveries=delivs)
-            if body.ad_id not in ads or body.scope_id not in scopes:
-                raise HTTPException(status_code=422, detail=f"Unknown (ad_id, scope_id) pair ({body.ad_id}, {body.scope_id}) for {body.request_id}.")
+            ad_lims = repo.get_ad_limits(req.request_id, req.campaign_id, req.as_of)
+            auth_pkgs = repo.get_authoritative_discrete_packages(req.request_id)
+            valid_pairs = (
+                {(str(d["ad_id"]), str(d["scope_id"])) for d in delivs}
+                | {(str(l["ad_id"]), str(l["scope_id"])) for l in ad_lims if l.get("ad_id") and l.get("scope_id")}
+                | {(lg.ad_id, lg.scope_id) for pkg in auth_pkgs for lg in pkg.legs}
+            )
+            if (body.ad_id, body.scope_id) not in valid_pairs or body.ad_id not in ads or body.scope_id not in scopes:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid ad-to-scope membership ({body.ad_id}, {body.scope_id}) for {body.request_id}.",
+                )
+
+            pair_dids = {str(d["delivery_id"]) for d in delivs if str(d["ad_id"]) == body.ad_id and str(d["scope_id"]) == body.scope_id}
             valid_sources = (
-                scopes
-                | set(ads.keys())
-                | {str(r["report_id"]) for r in repo.get_outcome_reports(req.request_id, req.as_of)}
-                | {str(r["report_id"]) for r in repo.get_secondary_reports(req.request_id, req.as_of)}
-                | {str(r["limit_id"]) for r in repo.get_ad_limits(req.request_id, req.campaign_id, req.as_of)}
-                | {r.restriction_id for r in repo.get_creative_restrictions(req.request_id, req.as_of)}
+                {body.scope_id, body.ad_id}
+                | {str(r["report_id"]) for r in repo.get_outcome_reports(req.request_id, req.as_of) if str(r.get("delivery_id")) in pair_dids}
+                | {str(r["report_id"]) for r in repo.get_secondary_reports(req.request_id, req.as_of) if str(r.get("delivery_id")) in pair_dids}
+                | {
+                    str(r["limit_id"]) for r in ad_lims
+                    if (not r.get("ad_id") or str(r.get("ad_id")) == body.ad_id)
+                    and (not r.get("scope_id") or str(r.get("scope_id")) == body.scope_id)
+                }
+                | {
+                    r.restriction_id for r in repo.get_creative_restrictions(req.request_id, req.as_of)
+                    if r.ad_id == body.ad_id and (r.scope_id is None or r.scope_id == body.scope_id)
+                }
             )
             missing_src = [s for s in body.source_ids if s not in valid_sources]
             if missing_src:
-                raise HTTPException(status_code=422, detail=f"Manual override cites unknown source_ids: {missing_src}")
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Manual override cites unknown or out-of-scope source_ids for ({body.ad_id}, {body.scope_id}): {missing_src}",
+                )
 
             ov = review_store.submit_manual_override(
                 request_id=body.request_id,

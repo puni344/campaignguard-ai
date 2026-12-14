@@ -59,9 +59,9 @@ class AuthoritativePackageOption:
                     "ad_id": l.ad_id,
                     "scope_id": l.scope_id,
                     "region": l.region,
-                    "spend_usd": float(l.spend_usd),
-                    "outcomes": float(l.outcomes),
-                    "contribution_per_outcome_usd": float(l.contribution_per_outcome_usd),
+                    "spend_usd": str(l.spend_usd),
+                    "outcomes": str(l.outcomes),
+                    "contribution_per_outcome_usd": str(l.contribution_per_outcome_usd),
                     "sec_num": l.sec_num,
                     "sec_den": l.sec_den,
                 }
