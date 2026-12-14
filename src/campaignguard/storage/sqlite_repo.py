@@ -266,8 +266,8 @@ class ReadOnlySQLiteRepo:
             out.append({
                 "slot_name": str(r["slot_name"]),
                 "contract_version": latest_ver,
-                "arm_media_costs_usd": json.loads(r["arm_media_costs_json"]),
-                "one_time_setup_fee_usd": float(r["one_time_setup_fee_usd"]),
+                "arm_media_costs_usd": [str(parse_finite_decimal(x, "arm_media_cost")) for x in json.loads(r["arm_media_costs_json"])],
+                "one_time_setup_fee_usd": str(parse_finite_decimal(r["one_time_setup_fee_usd"], "one_time_setup_fee_usd")),
                 "required_per_arm": r["required_per_arm"],
                 "available_per_arm": r["available_per_arm"],
                 "daily_capacity_per_arm": r["daily_capacity_per_arm"],
